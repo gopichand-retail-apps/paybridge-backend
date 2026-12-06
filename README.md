@@ -99,6 +99,7 @@ export DATABASE_USERNAME='paybridge_app'
 export DATABASE_PASSWORD='replace-with-a-secret-from-your-secret-manager'
 export PAYBRIDGE_WEBHOOK_SECRET='at-least-32-random-bytes-from-your-secret-manager'
 export LOCAL_PROFILE_LOGIN_ENABLED=false
+export PAYBRIDGE_ALLOWED_HOSTS='api.example.org'   # extra Host names; 127.0.0.1, localhost and [::1] always pass, "*" is rejected at startup
 mvn org.springframework.boot:spring-boot-maven-plugin:3.5.6:run
 ```
 
