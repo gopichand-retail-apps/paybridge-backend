@@ -321,7 +321,7 @@ class PaymentWorkflowIntegrationTest {
 
     mockMvc.perform(post("/api/v1/webhooks/receiver")
             .contentType(MediaType.APPLICATION_JSON)
-            .header("X-PayBridge-Signature", "sha256=00")
+            .header("PayBridge-Signature", "t=1,v1=00")
             .content("{\"eventId\":\"event-1\"}"))
         .andExpect(status().isUnauthorized())
         .andExpect(jsonPath("$.error.code", equalTo("INVALID_WEBHOOK_SIGNATURE")));

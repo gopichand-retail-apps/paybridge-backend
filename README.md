@@ -73,7 +73,7 @@ provider. The PostgreSQL profile disables local profile login by default.
 1. A merchant creates a payment intent with an `Idempotency-Key`.
 2. Merchant or operator simulates authorization; the selected synthetic outcome is approve or decline.
 3. An approved intent can be captured. Capture writes a transactional outbox event.
-4. A merchant or operator delivers pending events through the in-process HMAC-signed webhook receiver.
+4. A merchant or operator delivers pending events through the in-process HMAC-signed webhook receiver. Each event's body is fixed when it is queued and every attempt (time, outcome, error) is recorded. Failed attempts retry with bounded backoff (8 attempts), then the event is FAILED; an operator can redeliver the same bytes or resolve it with a reason. The receiver applies each event once, so repeated or concurrent deliveries are acknowledged as duplicates.
 5. An operator reconciles captured/refunded totals against verified events.
 6. An operator can void an authorized intent or record a bounded simulated refund. Overlapping refunds can never total more than was captured, and a rejected attempt changes nothing.
 7. Anyone who can see the intent can read its refund history (`GET /api/v1/payment-intents/{id}/refunds`): reference, actor, reason, currency, amount and the refundable balance left after each refund. Refunds recorded before migration V4 show no actor or remaining balance.

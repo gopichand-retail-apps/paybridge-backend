@@ -124,6 +124,31 @@ public final class ApiDtos {
 
   public record WebhookDeliveryResponse(List<WebhookAck> deliveries) {}
 
+  public record ResolveWebhookRequest(@NotBlank @Size(min = 4, max = 160) String reason) {}
+
+  public record WebhookAttemptView(
+      int attemptNo, String startedAt, String finishedAt, String outcome, String errorCode) {}
+
+  /** One outbox event and its delivery history. The signed body is deliberately not part of the view. */
+  public record WebhookDeliveryView(
+      String eventId,
+      String eventType,
+      long amountMinor,
+      String status,
+      String occurredAt,
+      int attemptCount,
+      String nextAttemptAt,
+      String lastErrorCode,
+      String deliveredAt,
+      String resolvedBy,
+      String resolutionNote,
+      String resolvedAt,
+      List<WebhookAttemptView> attempts) {}
+
+  public record WebhookDeliveryListResponse(List<WebhookDeliveryView> webhookDeliveries) {}
+
+  public record WebhookDeliveryDetailResponse(WebhookDeliveryView delivery) {}
+
   public record ReconciliationResponse(ReconciliationView reconciliation) {}
 
   public record PaymentIntentResponse(PaymentIntentView paymentIntent, boolean duplicate) {}

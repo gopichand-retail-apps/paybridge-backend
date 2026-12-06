@@ -110,6 +110,31 @@ final class ApiTestClient {
     return get("/api/v1/payment-intents/{id}/refunds", intentId);
   }
 
+  MockHttpServletRequestBuilder deliveriesRequest(MockHttpSession session, String intentId) {
+    return get("/api/v1/payment-intents/{id}/webhook-deliveries", intentId).session(session);
+  }
+
+  MockHttpServletRequestBuilder redeliverRequest(MockHttpSession session, String intentId, String eventId) {
+    return post("/api/v1/payment-intents/{id}/webhook-deliveries/{eventId}/redeliver", intentId, eventId)
+        .session(session)
+        .with(csrf());
+  }
+
+  MockHttpServletRequestBuilder resolveRequest(
+      MockHttpSession session, String intentId, String eventId, Object body) throws Exception {
+    return post("/api/v1/payment-intents/{id}/webhook-deliveries/{eventId}/resolve", intentId, eventId)
+        .session(session)
+        .with(csrf())
+        .contentType(MediaType.APPLICATION_JSON)
+        .content(objectMapper.writeValueAsBytes(body));
+  }
+
+  /** The id of the single outbox event a captured intent has queued. */
+  String firstEventId(MockHttpSession session, String intentId) throws Exception {
+    return json(send(deliveriesRequest(session, intentId))).path("webhookDeliveries").path(0).path("eventId")
+        .asText();
+  }
+
   String createIntent(MockHttpSession merchant, long amountMinor) throws Exception {
     MockHttpServletResponse response = send(createRequest(merchant, key("create"), amountMinor, "Synthetic order"));
     return json(response).path("paymentIntent").path("id").asText();

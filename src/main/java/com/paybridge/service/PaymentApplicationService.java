@@ -136,7 +136,7 @@ public class PaymentApplicationService {
     paymentRepository.insertCapture(intentId, intent.amountMinor(), providerSimulator.captureReference(),
         UUID.randomUUID().toString());
     paymentRepository.updateCapture(intentId, intent.amountMinor());
-    paymentRepository.insertOutboxEvent(intentId, "PAYMENT_CAPTURED", intent.amountMinor());
+    webhookDeliveryService.enqueue(intentId, "PAYMENT_CAPTURED", intent.amountMinor());
     rememberAction(principal, "CAPTURE", key, requestHash, intentId);
     recordAudit(principal, intent, "payment.capture.completed");
     LOGGER.info("eventName=paybridge.capture.completed outcome=success");
@@ -188,7 +188,7 @@ public class PaymentApplicationService {
           "Refund exceeds the remaining captured amount");
     }
     paymentRepository.insertRefund(intentId, request.amountMinor(), request.reason().trim(), principal.id());
-    paymentRepository.insertOutboxEvent(intentId, "PAYMENT_REFUNDED", request.amountMinor());
+    webhookDeliveryService.enqueue(intentId, "PAYMENT_REFUNDED", request.amountMinor());
     rememberAction(principal, "REFUND", key, requestHash, intentId);
     recordAudit(principal, intent, "payment.refund.recorded");
     LOGGER.info("eventName=paybridge.refund.completed outcome=success");

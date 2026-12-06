@@ -72,7 +72,7 @@ public class SecurityConfig {
     configuration.setAllowedMethods(List.of("GET", "POST", "OPTIONS"));
     configuration.setAllowedHeaders(List.of(
         "Content-Type", "X-Request-ID", "X-Trace-ID", "Idempotency-Key", "X-XSRF-TOKEN",
-        "X-PayBridge-Signature"));
+        "PayBridge-Signature"));
     configuration.setExposedHeaders(List.of("X-Request-ID", "X-Trace-ID"));
     configuration.setAllowCredentials(true);
     UrlBasedCorsConfigurationSource source = new UrlBasedCorsConfigurationSource();

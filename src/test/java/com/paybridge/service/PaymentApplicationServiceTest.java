@@ -205,7 +205,7 @@ class PaymentApplicationServiceTest {
 
     verify(repository).insertCapture(eq(INTENT_ID), eq(12500L), eq("SIM-CAP-1"), anyString());
     verify(repository).updateCapture(INTENT_ID, 12500);
-    verify(repository).insertOutboxEvent(INTENT_ID, "PAYMENT_CAPTURED", 12500);
+    verify(webhookDelivery).enqueue(INTENT_ID, "PAYMENT_CAPTURED", 12500);
     verify(repository).insertActionIdempotency(
         "user-merchant-01", "CAPTURE", KEY, Hashing.sha256("CAPTURE|" + INTENT_ID), INTENT_ID);
     when(repository.findPayment(INTENT_ID, "merchant-demo-01"))
@@ -240,7 +240,7 @@ class PaymentApplicationServiceTest {
     service.refund(INTENT_ID, partial, KEY, operator);
 
     verify(repository).insertRefund(INTENT_ID, 2500L, "Customer request", "user-operator-01");
-    verify(repository).insertOutboxEvent(INTENT_ID, "PAYMENT_REFUNDED", 2500);
+    verify(webhookDelivery).enqueue(INTENT_ID, "PAYMENT_REFUNDED", 2500);
     when(repository.findPayment(INTENT_ID, null))
         .thenReturn(Optional.of(intent(PaymentStatus.PARTIALLY_REFUNDED, SimulationOutcome.APPROVE, 12500, 2500)));
     when(repository.updateRefund(INTENT_ID, 10000)).thenReturn(true);
@@ -252,7 +252,7 @@ class PaymentApplicationServiceTest {
             () -> service.refund(
                 INTENT_ID, new RefundRequest(1, "Race recovery"), "refund-key-03", operator)).code());
     verify(repository, never()).insertRefund(eq(INTENT_ID), eq(1L), anyString(), anyString());
-    verify(repository, never()).insertOutboxEvent(INTENT_ID, "PAYMENT_REFUNDED", 1);
+    verify(webhookDelivery, never()).enqueue(INTENT_ID, "PAYMENT_REFUNDED", 1);
     verify(repository, never()).insertActionIdempotency(
         anyString(), eq("REFUND"), eq("refund-key-03"), anyString(), anyString());
     assertEquals("REFUND_EXCEEDS_CAPTURE",

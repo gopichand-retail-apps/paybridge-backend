@@ -9,7 +9,7 @@ PayBridge is a portfolio payment orchestration implementation using synthetic re
 - **Browser boundary:** untrusted UI input, session cookie, CSRF token, and request ID.
 - **API boundary:** authenticated requests, role checks, validation, payment state changes, and safe error responses.
 - **Persistence boundary:** payment intents, integer-minor-unit amounts, attempts, captures, refunds, webhook/outbox records, idempotency records, and audit events.
-- **Webhook boundary:** exact serialized payload and HMAC-SHA256 signature; receiver verifies before recording and deduplicates event IDs.
+- **Webhook boundary:** the exact stored body, signed with HMAC-SHA256 over `t + "." + body` in `PayBridge-Signature: t=<unix seconds>,v1=<hex>`; the receiver verifies the MAC in constant time, rejects a `t` more than five minutes from its clock (`STALE_WEBHOOK`), limits bodies to 16 KB, and applies each event ID once (the same bytes again are a `DUPLICATE`, different bytes are a 409).
 - **Logging boundary:** request IDs and allowlisted event fields only; no request/response body logging, session cookies, secrets, or card/bank data.
 
 ## Roles and authorization
@@ -17,7 +17,7 @@ PayBridge is a portfolio payment orchestration implementation using synthetic re
 | Role     | Scope                                                                                     |
 | -------- | ----------------------------------------------------------------------------------------- |
 | Merchant | Own merchant's intents; create, authorize, capture, and deliver their simulated webhooks. |
-| Operator | Cross-merchant operations; authorize/capture, void, refund, deliver webhooks, reconcile.  |
+| Operator | Cross-merchant operations; authorize/capture, void, refund, deliver webhooks, redeliver or resolve a webhook delivery (audited), reconcile.  |
 | Auditor  | Read-only access; no create or state-changing actions.                                    |
 
 The backend derives the principal from the server session. It does not trust a client-supplied role.
@@ -44,7 +44,8 @@ not-found for another merchant's intent.
 | Overlapping same-key commands             | Unique constraints plus a single whole-transaction retry (`IdempotencyRaceRetry`): the loser rolls back, then replays the winner's committed result. | `PaymentOverlapIntegrationTest` overlaps create, refund and capture on one key for 12 rounds each. |
 | Refund overspend by overlapping requests  | Guarded `UPDATE ... captured - refunded >= amount` takes the row lock; `ck_payment_intent_refund` is a second barrier; a rejected attempt writes nothing. | Overlap test: two 70% refunds on one balance give one 200, one 409 and one refund row. A mutation removing the guard fails it. |
 | Refund history disclosure                 | The history route reuses the intent scope check; another merchant's intent returns 404 and unauthenticated callers get 401. Actor names come only from the synthetic profile catalog. | `RefundHistoryIntegrationTest` covers owner, auditor, foreign merchant and anonymous callers. |
-| Webhook forgery/replay                    | HMAC-SHA256 over exact raw body, constant-time signature comparison, event-ID deduplication.                                                                          | Integration test rejects unsigned/invalid signatures and verifies duplicate delivery behavior.                             |
+| Webhook forgery/replay                    | HMAC-SHA256 over the timestamp and exact raw body, constant-time comparison, five-minute window on the signed timestamp, apply-once receipt per event ID. A captured signature stops working after the window, and a changed body or timestamp invalidates it. | Unit and integration tests cover invalid, stale and future timestamps, an old event with a fresh timestamp, duplicate and changed-body delivery, and two concurrent deliveries. |
+| Operator misuse of delivery actions       | Redeliver and resolve are OPERATOR only, scoped like the payment (another merchant 404, anonymous 401), require a reason to resolve, and each writes an audit event. Redelivery re-sends stored bytes and cannot alter an event. | Integration tests: merchant and auditor get 403, other merchant 404, one audit event per action.                           |
 | Unsafe input or payload expansion         | Bean Validation, strict unknown-field handling, bounded request models and request body constraints.                                                                  | Integration tests cover malformed role input and client telemetry allowlist.                                               |
 | Client error event leaks                  | `/api/v1/client-errors` accepts only `eventName=ui.error`; it does not accept a stack, URL, or user payload.                                                          | Integration test rejects unknown `stack` field.                                                                            |
 | Log leakage                               | Structured logs avoid request/response bodies and sensitive headers; client event logs contain only event name/outcome.                                               | Code inspection; automated tests do not prove complete log redaction.                                                      |

@@ -246,45 +246,20 @@ public class PaymentRepository {
     return updated == 1;
   }
 
-  public void insertOutboxEvent(String intentId, String eventType, long amountMinor) {
-    jdbcTemplate.update("""
-        INSERT INTO webhook_outbox (event_id, payment_intent_id, event_type, amount_minor, delivery_status)
-        VALUES (?, ?, ?, ?, 'PENDING')
-        """, UUID.randomUUID().toString(), intentId, eventType, amountMinor);
-  }
-
-  public List<PendingWebhook> findPendingWebhooks(String intentId) {
-    return jdbcTemplate.query("""
-        SELECT event_id, payment_intent_id, event_type, amount_minor
-        FROM webhook_outbox WHERE payment_intent_id = ? AND delivery_status = 'PENDING'
-        ORDER BY created_at ASC
-        """, (resultSet, rowNumber) -> new PendingWebhook(
-        resultSet.getString("event_id"),
-        resultSet.getString("payment_intent_id"),
-        resultSet.getString("event_type"),
-        resultSet.getLong("amount_minor")), intentId);
-  }
-
   public Optional<String> findWebhookHash(String eventId) {
     return jdbcTemplate.query(
         "SELECT payload_hash FROM webhook_events WHERE event_id = ?",
         (resultSet, rowNumber) -> resultSet.getString("payload_hash"), eventId).stream().findFirst();
   }
 
-  public void insertWebhook(ProviderWebhookPayload payload, String payloadHash) {
-    jdbcTemplate.update("""
+  /** Inserts the receipt unless one exists for this event id; true only for the caller that created it. */
+  public boolean insertWebhook(ProviderWebhookPayload payload, String payloadHash) {
+    return jdbcTemplate.update("""
         INSERT INTO webhook_events (
           event_id, payment_intent_id, event_type, amount_minor, payload_hash, signature_verified
         ) VALUES (?, ?, ?, ?, ?, TRUE)
-        """, payload.eventId(), payload.intentId(), payload.eventType(), payload.amountMinor(), payloadHash);
-  }
-
-  public void markOutboxDelivered(String eventId) {
-    jdbcTemplate.update("""
-        UPDATE webhook_outbox
-        SET delivery_status = 'DELIVERED', delivered_at = CURRENT_TIMESTAMP
-        WHERE event_id = ? AND delivery_status = 'PENDING'
-        """, eventId);
+        ON CONFLICT DO NOTHING
+        """, payload.eventId(), payload.intentId(), payload.eventType(), payload.amountMinor(), payloadHash) == 1;
   }
 
   public long sumWebhookAmount(String intentId, String eventType) {
@@ -494,8 +469,6 @@ public class PaymentRepository {
   public record CreateIdempotencyRecord(String intentId, String requestHash) {}
 
   public record ActionIdempotencyRecord(String requestHash, String entityId) {}
-
-  public record PendingWebhook(String eventId, String intentId, String eventType, long amountMinor) {}
 
   private record OverviewCounts(
       long totalCount,

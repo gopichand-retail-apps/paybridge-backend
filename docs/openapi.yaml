@@ -275,13 +275,104 @@ paths:
         '403':
           $ref: '#/components/responses/Forbidden'
   /api/v1/payment-intents/{intentId}/webhook-deliveries:
+    get:
+      summary: List the payment's webhook events with status, attempts and next retry
+      description: >
+        Scoped like the payment: another merchant's payment is 404. The signed body is not part of the response.
+      parameters:
+        - $ref: '#/components/parameters/IntentId'
+      responses:
+        '200':
+          description: Deliveries, oldest first
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: false
+                required: [webhookDeliveries]
+                properties:
+                  webhookDeliveries:
+                    type: array
+                    items:
+                      $ref: '#/components/schemas/WebhookDelivery'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          $ref: '#/components/responses/NotFound'
     post:
-      summary: Deliver pending HMAC-signed synthetic webhook events
+      summary: Attempt every pending webhook event of the payment now
+      description: >
+        Sends each pending event's original bytes, re-signed with the current time. A rejected or failed attempt is
+        recorded and scheduled for retry; it is reported in the acknowledgement status (REJECTED or ERROR), not as an
+        HTTP error.
       parameters:
         - $ref: '#/components/parameters/IntentId'
       responses:
         '200':
           description: Delivery acknowledgements
+  /api/v1/payment-intents/{intentId}/webhook-deliveries/{eventId}/redeliver:
+    post:
+      summary: Operator re-sends one PENDING or FAILED event with its original bytes
+      description: >
+        OPERATOR only. Writes one attempt record and one payment.webhook.redelivered audit event. A DELIVERED or
+        RESOLVED event answers 409 INVALID_WEBHOOK_STATE.
+      parameters:
+        - $ref: '#/components/parameters/IntentId'
+        - $ref: '#/components/parameters/EventId'
+      responses:
+        '200':
+          description: The event after the attempt
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/WebhookDeliveryResponse'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          description: The event is not PENDING or FAILED (INVALID_WEBHOOK_STATE)
+  /api/v1/payment-intents/{intentId}/webhook-deliveries/{eventId}/resolve:
+    post:
+      summary: Operator marks one PENDING or FAILED event RESOLVED with a reason
+      description: >
+        OPERATOR only. Records who, when and why, and one payment.webhook.resolved audit event. Resolving does not
+        deliver the event: reconciliation still compares delivered receipts.
+      parameters:
+        - $ref: '#/components/parameters/IntentId'
+        - $ref: '#/components/parameters/EventId'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [reason]
+              properties:
+                reason:
+                  type: string
+                  minLength: 4
+                  maxLength: 160
+      responses:
+        '200':
+          description: The resolved event
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/WebhookDeliveryResponse'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          description: The event is not PENDING or FAILED (INVALID_WEBHOOK_STATE)
   /api/v1/webhook-events:
     get:
       summary: List role-scoped verified webhook events
@@ -333,15 +424,20 @@ paths:
   /api/v1/webhooks/receiver:
     post:
       summary: Receive an HMAC-signed synthetic provider event
+      description: >
+        The signature header is `t=<unix seconds>,v1=<hex HMAC-SHA256 of t + "." + body>`. The five-minute replay
+        window applies to t, not to the event's occurredAt, so an honest retry of an old event with a fresh t is
+        accepted. The body is limited to 16 KB. An event is applied once: the same bytes again answer DUPLICATE
+        (also for two concurrent deliveries), different bytes under the same eventId answer 409.
       security:
         - webhookSignature: []
       parameters:
-        - name: X-PayBridge-Signature
+        - name: PayBridge-Signature
           in: header
           required: true
           schema:
             type: string
-            pattern: '^sha256=[a-f0-9]+$'
+            pattern: '^t=[0-9]+,v1=[a-f0-9]+$'
       requestBody:
         required: true
         content:
@@ -350,9 +446,15 @@ paths:
               $ref: '#/components/schemas/ProviderWebhookPayload'
       responses:
         '200':
-          description: Event accepted or identified as a duplicate
+          description: Event accepted (DELIVERED) or identified as a duplicate (DUPLICATE)
+        '400':
+          $ref: '#/components/responses/BadRequest'
         '401':
-          description: Signature invalid
+          description: Signature invalid (INVALID_WEBHOOK_SIGNATURE) or t outside the window (STALE_WEBHOOK)
+        '404':
+          description: Unknown payment (PAYMENT_NOT_FOUND)
+        '409':
+          description: Event id reused with different bytes (WEBHOOK_EVENT_CONFLICT) or amount mismatch
 components:
   securitySchemes:
     sessionCookie:
@@ -367,7 +469,7 @@ components:
     webhookSignature:
       type: apiKey
       in: header
-      name: X-PayBridge-Signature
+      name: PayBridge-Signature
   parameters:
     RequestId:
       name: X-Request-ID
@@ -386,6 +488,12 @@ components:
         maxLength: 128
     IntentId:
       name: intentId
+      in: path
+      required: true
+      schema:
+        type: string
+    EventId:
+      name: eventId
       in: path
       required: true
       schema:
@@ -507,6 +615,70 @@ components:
         simulationOutcome:
           type: string
           enum: [APPROVE, DECLINE]
+    WebhookDeliveryResponse:
+      type: object
+      additionalProperties: false
+      required: [delivery]
+      properties:
+        delivery:
+          $ref: '#/components/schemas/WebhookDelivery'
+    WebhookDelivery:
+      type: object
+      additionalProperties: false
+      required: [eventId, eventType, amountMinor, status, attemptCount, attempts]
+      properties:
+        eventId:
+          type: string
+        eventType:
+          type: string
+        amountMinor:
+          type: integer
+        status:
+          type: string
+          enum: [PENDING, DELIVERED, FAILED, RESOLVED]
+        occurredAt:
+          type: string
+          format: date-time
+          description: Set once when the event was queued; never changes.
+        attemptCount:
+          type: integer
+        nextAttemptAt:
+          type: [string, 'null']
+          format: date-time
+        lastErrorCode:
+          type: [string, 'null']
+        deliveredAt:
+          type: [string, 'null']
+          format: date-time
+        resolvedBy:
+          type: [string, 'null']
+        resolutionNote:
+          type: [string, 'null']
+        resolvedAt:
+          type: [string, 'null']
+          format: date-time
+        attempts:
+          type: array
+          items:
+            $ref: '#/components/schemas/WebhookAttempt'
+    WebhookAttempt:
+      type: object
+      additionalProperties: false
+      required: [attemptNo, startedAt, outcome]
+      properties:
+        attemptNo:
+          type: integer
+        startedAt:
+          type: string
+          format: date-time
+        finishedAt:
+          type: [string, 'null']
+          format: date-time
+        outcome:
+          type: string
+          enum: [DELIVERED, DUPLICATE, REJECTED, ERROR]
+        errorCode:
+          type: [string, 'null']
     ProviderWebhookPayload:
       type: object
       additionalProperties: false

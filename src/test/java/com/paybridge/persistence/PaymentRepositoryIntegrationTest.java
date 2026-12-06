@@ -9,6 +9,9 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 import com.paybridge.api.ApiDtos.PaymentIntentView;
 import com.paybridge.api.ApiDtos.ProviderWebhookPayload;
 import com.paybridge.api.ApiException;
+import com.paybridge.persistence.WebhookOutboxRepository.AttemptRecord;
+import com.paybridge.persistence.WebhookOutboxRepository.Disposition;
+import com.paybridge.persistence.WebhookOutboxRepository.OutboxEvent;
 import java.time.Instant;
 import java.util.List;
 import java.util.UUID;
@@ -25,6 +28,9 @@ import org.springframework.transaction.annotation.Transactional;
 class PaymentRepositoryIntegrationTest {
   @Autowired
   private PaymentRepository repository;
+
+  @Autowired
+  private WebhookOutboxRepository outbox;
 
   @Autowired
   private JdbcTemplate jdbcTemplate;
@@ -124,17 +130,20 @@ class PaymentRepositoryIntegrationTest {
     String intentId = newIntent("merchant-demo-01", "Webhook repository intent");
     repository.updateAuthorization(intentId, "AUTHORIZED");
     repository.updateCapture(intentId, 5000);
-    repository.insertOutboxEvent(intentId, "PAYMENT_CAPTURED", 5000);
+    String captureEventId = UUID.randomUUID().toString();
+    outbox.insert(new OutboxEvent(captureEventId, intentId, "PAYMENT_CAPTURED", 5000, Instant.now(), "{}"));
     assertEquals(1, repository.countPendingWebhooks(intentId));
-    String captureEventId = repository.findPendingWebhooks(intentId).get(0).eventId();
+    assertEquals(List.of(captureEventId), outbox.findPendingEventIds(intentId));
     String refundEventId = UUID.randomUUID().toString();
 
     ProviderWebhookPayload capture = new ProviderWebhookPayload(
         captureEventId, "PAYMENT_CAPTURED", intentId, 5000, Instant.now());
     ProviderWebhookPayload refund = new ProviderWebhookPayload(
         refundEventId, "PAYMENT_REFUNDED", intentId, 1500, Instant.now());
-    repository.insertWebhook(capture, "a".repeat(64));
-    repository.insertWebhook(refund, "b".repeat(64));
+    assertTrue(repository.insertWebhook(capture, "a".repeat(64)));
+    assertTrue(repository.insertWebhook(refund, "b".repeat(64)));
+    assertFalse(repository.insertWebhook(capture, "a".repeat(64)));
+    assertFalse(repository.insertWebhook(capture, "c".repeat(64)));
     assertEquals("a".repeat(64), repository.findWebhookHash(captureEventId).orElseThrow());
     assertTrue(repository.findWebhookHash("missing-event").isEmpty());
     assertEquals(5000, repository.sumWebhookAmount(intentId, "PAYMENT_CAPTURED"));
@@ -148,10 +157,12 @@ class PaymentRepositoryIntegrationTest {
     assertEquals(2, repository.findWebhookEvents("merchant-demo-01", intentId, 100).size());
     assertTrue(repository.findWebhookEvents("merchant-demo-02", intentId, 100).isEmpty());
 
-    repository.markOutboxDelivered(captureEventId);
-    repository.markOutboxDelivered(captureEventId);
+    Instant now = Instant.now();
+    outbox.completeAttempt(
+        new AttemptRecord(captureEventId, outbox.claimAttempt(captureEventId), now, now, "DELIVERED", null),
+        new Disposition("DELIVERED", null));
     assertEquals(0, repository.countPendingWebhooks(intentId));
-    assertTrue(repository.findPendingWebhooks(intentId).isEmpty());
+    assertTrue(outbox.findPendingEventIds(intentId).isEmpty());
   }
 
   @Test
@@ -160,7 +171,8 @@ class PaymentRepositoryIntegrationTest {
     String cedarId = newIntent("merchant-demo-02", "Other merchant audit intent");
     repository.updateAuthorization(northstarId, "AUTHORIZED");
     repository.updateCapture(northstarId, 4000);
-    repository.insertOutboxEvent(northstarId, "PAYMENT_CAPTURED", 4000);
+    outbox.insert(new OutboxEvent(
+        UUID.randomUUID().toString(), northstarId, "PAYMENT_CAPTURED", 4000, Instant.now(), "{}"));
     String matchingId = repository.insertReconciliation(northstarId, 4000, 4000, 0, 0, "MATCHED");
     String mismatchId = repository.insertReconciliation(northstarId, 4000, 3000, 0, 0, "MISMATCH");
 
