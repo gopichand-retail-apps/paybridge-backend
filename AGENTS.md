@@ -1,6 +1,6 @@
 # APP-05 PayBridge - Agent Instructions
 
-This repository owns the PayBridge backend. Before changes, read `~/Downloads/PORTFOLIO_COMPLETE_AGENT_PLAYBOOK.md` and `~/Downloads/APP-05_PAYBRIDGE.md`; those are the full architecture, UX, security, and delivery requirements.
+This repository owns the PayBridge backend. Before changes, read `README.md`, `docs/architecture.md` and `docs/openapi.yaml` in this repository; they hold the architecture, security notes and API contract.
 
 ## Mandatory code quality
 - Use supported Java LTS/Spring Boot conventions, constructor injection, DTO validation, and transactional domain boundaries. Keep domain logic independent of web frameworks where practical.
