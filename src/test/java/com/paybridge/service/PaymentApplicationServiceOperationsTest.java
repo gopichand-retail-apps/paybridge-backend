@@ -18,7 +18,11 @@ import com.paybridge.domain.AppRole;
 import com.paybridge.domain.DemoPrincipal;
 import com.paybridge.domain.PaymentStatus;
 import com.paybridge.domain.SimulationOutcome;
+import com.paybridge.persistence.AuditRepository;
 import com.paybridge.persistence.PaymentRepository;
+import com.paybridge.persistence.ReconciliationRepository;
+import com.paybridge.persistence.RefundRepository;
+import com.paybridge.persistence.WebhookReceiptRepository;
 import java.util.List;
 import java.util.Optional;
 import org.junit.jupiter.api.BeforeEach;
@@ -34,23 +38,34 @@ class PaymentApplicationServiceOperationsTest {
       new DemoPrincipal("user-auditor-01", "Sam Rivera", AppRole.AUDITOR, null);
 
   private PaymentRepository repository;
+  private WebhookReceiptRepository webhookReceiptRepository;
+  private ReconciliationRepository reconciliationRepository;
+  private AuditRepository auditRepository;
   private WebhookDeliveryService webhookDelivery;
   private PaymentApplicationService service;
 
   @BeforeEach
   void setUp() {
     repository = mock(PaymentRepository.class);
+    RefundRepository refundRepository = mock(RefundRepository.class);
+    webhookReceiptRepository = mock(WebhookReceiptRepository.class);
+    reconciliationRepository = mock(ReconciliationRepository.class);
+    auditRepository = mock(AuditRepository.class);
     PaymentProviderSimulator provider = mock(PaymentProviderSimulator.class);
     webhookDelivery = mock(WebhookDeliveryService.class);
-    service = new PaymentApplicationService(repository, provider, webhookDelivery);
+    service = new PaymentApplicationService(
+        repository, refundRepository, webhookReceiptRepository, reconciliationRepository, auditRepository,
+        provider, webhookDelivery);
     when(repository.findPayment(anyString(), nullable(String.class)))
         .thenReturn(Optional.of(intent(PaymentStatus.CREATED, 0, 0)));
     when(repository.findActionIdempotency(anyString(), anyString(), anyString())).thenReturn(Optional.empty());
-    when(repository.sumWebhookAmount(anyString(), anyString())).thenReturn(0L);
-    when(repository.countPendingWebhooks(anyString())).thenReturn(0L);
-    when(repository.insertReconciliation(anyString(), anyLong(), anyLong(), anyLong(), anyLong(), anyString()))
+    when(webhookReceiptRepository.sumWebhookAmount(anyString(), anyString())).thenReturn(0L);
+    when(webhookReceiptRepository.countPendingWebhooks(anyString())).thenReturn(0L);
+    when(reconciliationRepository.insertReconciliation(
+        anyString(), anyLong(), anyLong(), anyLong(), anyLong(), anyString()))
         .thenReturn("reconciliation-operations-001");
-    when(repository.findReconciliation(anyString())).thenReturn(Optional.of(reconciliation("MATCHED")));
+    when(reconciliationRepository.findReconciliation(anyString()))
+        .thenReturn(Optional.of(reconciliation("MATCHED")));
   }
 
   @Test
@@ -62,12 +77,12 @@ class PaymentApplicationServiceOperationsTest {
     service.auditEvents(merchant, 4);
     service.auditEvents(operator, 5);
 
-    verify(repository).findWebhookEvents("merchant-demo-01", null, 1);
-    verify(repository).findWebhookEvents(null, INTENT_ID, 100);
-    verify(repository).findReconciliations("merchant-demo-01", 2);
-    verify(repository).findReconciliations(null, 3);
-    verify(repository).findAuditEvents("merchant-demo-01", 4);
-    verify(repository).findAuditEvents(null, 5);
+    verify(webhookReceiptRepository).findWebhookEvents("merchant-demo-01", null, 1);
+    verify(webhookReceiptRepository).findWebhookEvents(null, INTENT_ID, 100);
+    verify(reconciliationRepository).findReconciliations("merchant-demo-01", 2);
+    verify(reconciliationRepository).findReconciliations(null, 3);
+    verify(auditRepository).findAuditEvents("merchant-demo-01", 4);
+    verify(auditRepository).findAuditEvents(null, 5);
 
     when(repository.findPayment("missing", "merchant-demo-01")).thenReturn(Optional.empty());
     assertEquals("PAYMENT_NOT_FOUND",

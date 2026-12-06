@@ -7,7 +7,7 @@ import static org.springframework.test.web.servlet.request.MockMvcRequestBuilder
 
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.paybridge.api.ApiDtos.ProviderWebhookPayload;
-import com.paybridge.persistence.PaymentRepository;
+import com.paybridge.persistence.WebhookReceiptRepository;
 import com.paybridge.service.WebhookSignatureService;
 import java.time.Instant;
 import java.util.List;
@@ -50,7 +50,7 @@ class WebhookReceiverConcurrencyIntegrationTest {
   private WebhookSignatureService signatureService;
 
   @MockitoSpyBean
-  private PaymentRepository repository;
+  private WebhookReceiptRepository repository;
 
   @Test
   void twoThreadsDeliveringTheSameEventGetOneDeliveredAndOneDuplicateAndNoServerError() throws Exception {

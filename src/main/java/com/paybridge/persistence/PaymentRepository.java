@@ -1,28 +1,18 @@
 package com.paybridge.persistence;
 
-import com.paybridge.api.ApiDtos.AuditEventView;
 import com.paybridge.api.ApiDtos.OverviewView;
 import com.paybridge.api.ApiDtos.PaymentIntentView;
-import com.paybridge.api.ApiDtos.ReconciliationView;
-import com.paybridge.api.ApiDtos.RefundView;
-import com.paybridge.api.ApiDtos.WebhookEventView;
-import com.paybridge.api.ApiDtos.ProviderWebhookPayload;
-import com.paybridge.api.ApiException;
 import com.paybridge.domain.PaymentStatus;
 import com.paybridge.domain.SimulationOutcome;
-import java.sql.ResultSet;
-import java.sql.SQLException;
-import java.sql.Timestamp;
-import java.time.OffsetDateTime;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Optional;
 import java.util.UUID;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.jdbc.core.RowMapper;
-import org.springframework.http.HttpStatus;
 import org.springframework.stereotype.Repository;
 
+/** Persistence for payment intents, idempotency records, attempts, captures, and overview metrics. */
 @Repository
 public class PaymentRepository {
   private static final String PAYMENT_SELECT = """
@@ -51,10 +41,10 @@ public class PaymentRepository {
           resultSet.getLong("refunded_amount_minor"),
           resultSet.getInt("webhook_count"),
           resultSet.getString("latest_reconciliation"),
-          timestamp(resultSet, "created_at"),
-          timestamp(resultSet, "updated_at"),
-          timestamp(resultSet, "authorized_at"),
-          timestamp(resultSet, "captured_at"));
+          JdbcMapping.timestamp(resultSet, "created_at"),
+          JdbcMapping.timestamp(resultSet, "updated_at"),
+          JdbcMapping.timestamp(resultSet, "authorized_at"),
+          JdbcMapping.timestamp(resultSet, "captured_at"));
 
   private final JdbcTemplate jdbcTemplate;
 
@@ -65,7 +55,7 @@ public class PaymentRepository {
   public List<PaymentIntentView> findPayments(String merchantId, String status, String search, int limit) {
     StringBuilder sql = new StringBuilder(PAYMENT_SELECT).append(" WHERE 1 = 1");
     List<Object> parameters = new ArrayList<>();
-    appendMerchantScope(sql, parameters, merchantId);
+    JdbcMapping.appendMerchantScope(sql, parameters, merchantId);
     if (status != null) {
       sql.append(" AND pi.status = ?");
       parameters.add(status);
@@ -84,7 +74,7 @@ public class PaymentRepository {
   public Optional<PaymentIntentView> findPayment(String intentId, String merchantId) {
     StringBuilder sql = new StringBuilder(PAYMENT_SELECT).append(" WHERE pi.id = ?");
     List<Object> parameters = new ArrayList<>(List.of(intentId));
-    appendMerchantScope(sql, parameters, merchantId);
+    JdbcMapping.appendMerchantScope(sql, parameters, merchantId);
     return jdbcTemplate.query(sql.toString(), PAYMENT_MAPPER, parameters.toArray()).stream().findFirst();
   }
 
@@ -167,7 +157,7 @@ public class PaymentRepository {
           updated_at = CURRENT_TIMESTAMP, version = version + 1
         WHERE id = ? AND status = 'CREATED'
         """, status, status, intentId);
-    requireSingleUpdate(updated);
+    JdbcMapping.requireSingleUpdate(updated);
   }
 
   public void insertCapture(String intentId, long amountMinor, String providerReference, String idempotencyKey) {
@@ -184,7 +174,7 @@ public class PaymentRepository {
           updated_at = CURRENT_TIMESTAMP, version = version + 1
         WHERE id = ? AND status = 'AUTHORIZED' AND captured_amount_minor = 0
         """, amountMinor, intentId);
-    requireSingleUpdate(updated);
+    JdbcMapping.requireSingleUpdate(updated);
   }
 
   public void updateVoid(String intentId) {
@@ -193,209 +183,7 @@ public class PaymentRepository {
         SET status = 'VOIDED', updated_at = CURRENT_TIMESTAMP, version = version + 1
         WHERE id = ? AND status = 'AUTHORIZED'
         """, intentId);
-    requireSingleUpdate(updated);
-  }
-
-  /**
-   * Records a refund after {@link #updateRefund} succeeded in the same transaction. The remaining balance is read
-   * from the intent row this transaction already holds locked, so it is exact even when refunds overlap.
-   */
-  public void insertRefund(String intentId, long amountMinor, String reason, String actorId) {
-    jdbcTemplate.update("""
-        INSERT INTO payment_refunds (
-          id, payment_intent_id, amount_minor, reason, idempotency_key, actor_id, remaining_after_minor
-        )
-        SELECT ?, pi.id, ?, ?, ?, ?, pi.captured_amount_minor - pi.refunded_amount_minor
-        FROM payment_intents pi WHERE pi.id = ?
-        """, UUID.randomUUID().toString(), amountMinor, reason, UUID.randomUUID().toString(), actorId, intentId);
-  }
-
-  /** Newest first. Ties break on the smaller remaining balance, which is always the later refund. */
-  public List<RefundView> findRefunds(String intentId) {
-    return jdbcTemplate.query("""
-        SELECT r.id, r.payment_intent_id, r.actor_id, r.reason, pi.currency, r.amount_minor,
-          r.remaining_after_minor, r.created_at
-        FROM payment_refunds r
-        JOIN payment_intents pi ON pi.id = r.payment_intent_id
-        WHERE r.payment_intent_id = ?
-        ORDER BY r.created_at DESC, r.remaining_after_minor ASC NULLS LAST
-        """, (resultSet, rowNumber) -> new RefundView(
-        resultSet.getString("id"),
-        resultSet.getString("payment_intent_id"),
-        resultSet.getString("actor_id"),
-        null,
-        resultSet.getString("reason"),
-        resultSet.getString("currency"),
-        resultSet.getLong("amount_minor"),
-        resultSet.getObject("remaining_after_minor") == null ? null : resultSet.getLong("remaining_after_minor"),
-        timestamp(resultSet, "created_at")), intentId);
-  }
-
-  public boolean updateRefund(String intentId, long refundAmountMinor) {
-    int updated = jdbcTemplate.update("""
-        UPDATE payment_intents
-        SET status = CASE
-              WHEN refunded_amount_minor + ? = captured_amount_minor THEN 'REFUNDED'
-              ELSE 'PARTIALLY_REFUNDED'
-            END,
-          refunded_amount_minor = refunded_amount_minor + ?,
-          updated_at = CURRENT_TIMESTAMP, version = version + 1
-        WHERE id = ? AND status IN ('CAPTURED', 'PARTIALLY_REFUNDED')
-          AND captured_amount_minor - refunded_amount_minor >= ?
-        """, refundAmountMinor, refundAmountMinor, intentId, refundAmountMinor);
-    return updated == 1;
-  }
-
-  public Optional<String> findWebhookHash(String eventId) {
-    return jdbcTemplate.query(
-        "SELECT payload_hash FROM webhook_events WHERE event_id = ?",
-        (resultSet, rowNumber) -> resultSet.getString("payload_hash"), eventId).stream().findFirst();
-  }
-
-  /** Inserts the receipt unless one exists for this event id; true only for the caller that created it. */
-  public boolean insertWebhook(ProviderWebhookPayload payload, String payloadHash) {
-    return jdbcTemplate.update("""
-        INSERT INTO webhook_events (
-          event_id, payment_intent_id, event_type, amount_minor, payload_hash, signature_verified
-        ) VALUES (?, ?, ?, ?, ?, TRUE)
-        ON CONFLICT DO NOTHING
-        """, payload.eventId(), payload.intentId(), payload.eventType(), payload.amountMinor(), payloadHash) == 1;
-  }
-
-  public long sumWebhookAmount(String intentId, String eventType) {
-    Long total = jdbcTemplate.queryForObject("""
-        SELECT COALESCE(SUM(amount_minor), 0) FROM webhook_events
-        WHERE payment_intent_id = ? AND event_type = ?
-        """, Long.class, intentId, eventType);
-    return total == null ? 0 : total;
-  }
-
-  public long countPendingWebhooks(String intentId) {
-    Long count = jdbcTemplate.queryForObject("""
-        SELECT COUNT(*) FROM webhook_outbox
-        WHERE payment_intent_id = ? AND delivery_status = 'PENDING'
-        """, Long.class, intentId);
-    return count == null ? 0 : count;
-  }
-
-  public List<WebhookEventView> findWebhookEvents(String merchantId, String intentId, int limit) {
-    StringBuilder sql = new StringBuilder("""
-        SELECT we.event_id, we.payment_intent_id, we.event_type, we.amount_minor,
-          we.signature_verified, we.received_at
-        FROM webhook_events we JOIN payment_intents pi ON pi.id = we.payment_intent_id
-        WHERE 1 = 1
-        """);
-    List<Object> parameters = new ArrayList<>();
-    if (merchantId != null) {
-      sql.append(" AND pi.merchant_id = ?");
-      parameters.add(merchantId);
-    }
-    if (intentId != null) {
-      sql.append(" AND we.payment_intent_id = ?");
-      parameters.add(intentId);
-    }
-    sql.append(" ORDER BY we.received_at DESC LIMIT ?");
-    parameters.add(limit);
-    return jdbcTemplate.query(sql.toString(), (resultSet, rowNumber) -> new WebhookEventView(
-        resultSet.getString("event_id"),
-        resultSet.getString("payment_intent_id"),
-        resultSet.getString("event_type"),
-        resultSet.getLong("amount_minor"),
-        resultSet.getBoolean("signature_verified"),
-        timestamp(resultSet, "received_at")), parameters.toArray());
-  }
-
-  public String insertReconciliation(
-      String intentId,
-      long expectedCaptured,
-      long observedCaptured,
-      long expectedRefunded,
-      long observedRefunded,
-      String result) {
-    String reconciliationId = UUID.randomUUID().toString();
-    jdbcTemplate.update("""
-        INSERT INTO reconciliations (
-          id, payment_intent_id, expected_captured_minor, observed_captured_minor,
-          expected_refunded_minor, observed_refunded_minor, result
-        ) VALUES (?, ?, ?, ?, ?, ?, ?)
-        """, reconciliationId, intentId, expectedCaptured, observedCaptured,
-        expectedRefunded, observedRefunded, result);
-    return reconciliationId;
-  }
-
-  public Optional<ReconciliationView> findReconciliation(String reconciliationId) {
-    return jdbcTemplate.query("""
-        SELECT id, payment_intent_id, expected_captured_minor, observed_captured_minor,
-          expected_refunded_minor, observed_refunded_minor, result, reconciled_at
-        FROM reconciliations WHERE id = ?
-        """, (resultSet, rowNumber) -> new ReconciliationView(
-        resultSet.getString("id"),
-        resultSet.getString("payment_intent_id"),
-        resultSet.getLong("expected_captured_minor"),
-        resultSet.getLong("observed_captured_minor"),
-        resultSet.getLong("expected_refunded_minor"),
-        resultSet.getLong("observed_refunded_minor"),
-        resultSet.getString("result"),
-        timestamp(resultSet, "reconciled_at")), reconciliationId).stream().findFirst();
-  }
-
-  public List<ReconciliationView> findReconciliations(String merchantId, int limit) {
-    StringBuilder sql = new StringBuilder("""
-        SELECT r.id, r.payment_intent_id, r.expected_captured_minor, r.observed_captured_minor,
-          r.expected_refunded_minor, r.observed_refunded_minor, r.result, r.reconciled_at
-        FROM reconciliations r JOIN payment_intents pi ON pi.id = r.payment_intent_id
-        WHERE 1 = 1
-        """);
-    List<Object> parameters = new ArrayList<>();
-    if (merchantId != null) {
-      sql.append(" AND pi.merchant_id = ?");
-      parameters.add(merchantId);
-    }
-    sql.append(" ORDER BY r.reconciled_at DESC LIMIT ?");
-    parameters.add(limit);
-    return jdbcTemplate.query(sql.toString(), (resultSet, rowNumber) -> new ReconciliationView(
-        resultSet.getString("id"),
-        resultSet.getString("payment_intent_id"),
-        resultSet.getLong("expected_captured_minor"),
-        resultSet.getLong("observed_captured_minor"),
-        resultSet.getLong("expected_refunded_minor"),
-        resultSet.getLong("observed_refunded_minor"),
-        resultSet.getString("result"),
-        timestamp(resultSet, "reconciled_at")), parameters.toArray());
-  }
-
-  public void insertAuditEvent(
-      String actorId,
-      String merchantId,
-      String eventName,
-      String entityType,
-      String entityId) {
-    jdbcTemplate.update("""
-        INSERT INTO audit_events (id, actor_id, merchant_id, event_name, entity_type, entity_id)
-        VALUES (?, ?, ?, ?, ?, ?)
-        """, UUID.randomUUID().toString(), actorId, merchantId, eventName, entityType, entityId);
-  }
-
-  public List<AuditEventView> findAuditEvents(String merchantId, int limit) {
-    StringBuilder sql = new StringBuilder("""
-        SELECT id, actor_id, merchant_id, event_name, entity_type, entity_id, created_at
-        FROM audit_events WHERE 1 = 1
-        """);
-    List<Object> parameters = new ArrayList<>();
-    if (merchantId != null) {
-      sql.append(" AND merchant_id = ?");
-      parameters.add(merchantId);
-    }
-    sql.append(" ORDER BY created_at DESC LIMIT ?");
-    parameters.add(limit);
-    return jdbcTemplate.query(sql.toString(), (resultSet, rowNumber) -> new AuditEventView(
-        resultSet.getString("id"),
-        resultSet.getString("actor_id"),
-        resultSet.getString("merchant_id"),
-        resultSet.getString("event_name"),
-        resultSet.getString("entity_type"),
-        resultSet.getString("entity_id"),
-        timestamp(resultSet, "created_at")), parameters.toArray());
+    JdbcMapping.requireSingleUpdate(updated);
   }
 
   public OverviewView overview(String merchantId) {
@@ -411,7 +199,7 @@ public class PaymentRepository {
         FROM payment_intents pi WHERE 1 = 1
         """);
     List<Object> parameters = new ArrayList<>();
-    appendMerchantScope(sql, parameters, merchantId);
+    JdbcMapping.appendMerchantScope(sql, parameters, merchantId);
     OverviewCounts counts = jdbcTemplate.queryForObject(sql.toString(), (resultSet, rowNumber) ->
         new OverviewCounts(
             resultSet.getLong("total_count"),
@@ -424,11 +212,11 @@ public class PaymentRepository {
     String merchantFilter = merchantId == null ? "" : " AND pi.merchant_id = ?";
     List<Object> eventParameters = new ArrayList<>();
     if (merchantId != null) eventParameters.add(merchantId);
-    long pending = count("""
+    long pending = JdbcMapping.count(jdbcTemplate, """
         SELECT COUNT(*) FROM webhook_outbox wo JOIN payment_intents pi ON pi.id = wo.payment_intent_id
         WHERE wo.delivery_status = 'PENDING'
         """ + merchantFilter, eventParameters.toArray());
-    long mismatches = count("""
+    long mismatches = JdbcMapping.count(jdbcTemplate, """
         SELECT COUNT(*) FROM (
           SELECT r.payment_intent_id, MAX(r.reconciled_at) AS latest_at
           FROM reconciliations r JOIN payment_intents pi ON pi.id = r.payment_intent_id
@@ -437,33 +225,6 @@ public class PaymentRepository {
     return new OverviewView(counts.totalCount(), counts.capturedAmount(), counts.refundedAmount(),
         counts.createdCount(), counts.declinedCount(), pending, mismatches,
         counts.capturedCount(), counts.authorizedCount());
-  }
-
-  private long count(String sql, Object... parameters) {
-    Long result = jdbcTemplate.queryForObject(sql, Long.class, parameters);
-    return result == null ? 0 : result;
-  }
-
-  private static void appendMerchantScope(StringBuilder sql, List<Object> parameters, String merchantId) {
-    if (merchantId != null) {
-      sql.append(" AND pi.merchant_id = ?");
-      parameters.add(merchantId);
-    }
-  }
-
-  private static void requireSingleUpdate(int updated) {
-    if (updated != 1) {
-      throw new ApiException(HttpStatus.CONFLICT, "PAYMENT_STATE_CONFLICT",
-          "Payment state changed; reload and retry");
-    }
-  }
-
-  private static String timestamp(ResultSet resultSet, String column) throws SQLException {
-    Object value = resultSet.getObject(column);
-    if (value == null) return null;
-    if (value instanceof OffsetDateTime offsetDateTime) return offsetDateTime.toInstant().toString();
-    if (value instanceof Timestamp timestamp) return timestamp.toInstant().toString();
-    return value.toString();
   }
 
   public record CreateIdempotencyRecord(String intentId, String requestHash) {}

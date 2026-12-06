@@ -129,6 +129,11 @@
                     <include>com.paybridge.service.WorkspaceProfileCatalog</include>
                     <include>com.paybridge.service.Hashing</include>
                     <include>com.paybridge.persistence.PaymentRepository</include>
+                    <include>com.paybridge.persistence.RefundRepository</include>
+                    <include>com.paybridge.persistence.WebhookReceiptRepository</include>
+                    <include>com.paybridge.persistence.ReconciliationRepository</include>
+                    <include>com.paybridge.persistence.AuditRepository</include>
+                    <include>com.paybridge.persistence.JdbcMapping</include>
                     <include>com.paybridge.persistence.WebhookOutboxRepository</include>
                     <include>com.paybridge.service.WebhookOperationsService</include>
                     <include>com.paybridge.service.WebhookRetryPolicy</include>
@@ -162,6 +167,11 @@
                     <include>com.paybridge.service.WebhookSignatureService</include>
                     <include>com.paybridge.service.WorkspaceProfileCatalog</include>
                     <include>com.paybridge.persistence.PaymentRepository</include>
+                    <include>com.paybridge.persistence.RefundRepository</include>
+                    <include>com.paybridge.persistence.WebhookReceiptRepository</include>
+                    <include>com.paybridge.persistence.ReconciliationRepository</include>
+                    <include>com.paybridge.persistence.AuditRepository</include>
+                    <include>com.paybridge.persistence.JdbcMapping</include>
                     <include>com.paybridge.persistence.WebhookOutboxRepository</include>
                     <include>com.paybridge.service.WebhookDeliveryService</include>
                     <include>com.paybridge.service.WebhookOperationsService</include>

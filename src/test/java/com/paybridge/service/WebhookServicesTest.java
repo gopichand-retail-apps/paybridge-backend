@@ -20,6 +20,7 @@ import com.paybridge.api.ApiException;
 import com.paybridge.domain.PaymentStatus;
 import com.paybridge.domain.SimulationOutcome;
 import com.paybridge.persistence.PaymentRepository;
+import com.paybridge.persistence.WebhookReceiptRepository;
 import java.time.Clock;
 import java.time.Instant;
 import java.time.ZoneOffset;
@@ -36,17 +37,19 @@ class WebhookServicesTest {
   private static final Instant NOW = Instant.parse("2026-12-01T10:00:00Z");
   private final ObjectMapper objectMapper = new ObjectMapper().registerModule(new JavaTimeModule());
   private PaymentRepository repository;
+  private WebhookReceiptRepository webhookReceiptRepository;
   private WebhookSignatureService signatureService;
   private WebhookReceiverService receiverService;
 
   @BeforeEach
   void setUp() {
     repository = mock(PaymentRepository.class);
+    webhookReceiptRepository = mock(WebhookReceiptRepository.class);
     signatureService = new WebhookSignatureService(SECRET, true);
     receiverService = new WebhookReceiverService(
-        objectMapper, signatureService, repository, Clock.fixed(NOW, ZoneOffset.UTC));
-    when(repository.findWebhookHash(anyString())).thenReturn(Optional.empty());
-    when(repository.insertWebhook(any(), anyString())).thenReturn(true);
+        objectMapper, signatureService, repository, webhookReceiptRepository, Clock.fixed(NOW, ZoneOffset.UTC));
+    when(webhookReceiptRepository.findWebhookHash(anyString())).thenReturn(Optional.empty());
+    when(webhookReceiptRepository.insertWebhook(any(), anyString())).thenReturn(true);
     when(repository.findPayment(INTENT_ID, null)).thenReturn(Optional.of(intent(12500, 2500)));
   }
 
@@ -119,13 +122,14 @@ class WebhookServicesTest {
     byte[] raw = serialize(payload);
     String hash = Hashing.sha256(raw);
 
-    when(repository.findWebhookHash(payload.eventId())).thenReturn(Optional.of(hash));
+    when(webhookReceiptRepository.findWebhookHash(payload.eventId())).thenReturn(Optional.of(hash));
     WebhookAck duplicate = receiverService.receive(raw, signed(raw));
     assertTrue(duplicate.duplicate());
     assertEquals("DUPLICATE", duplicate.status());
-    verify(repository, never()).insertWebhook(any(), anyString());
+    verify(webhookReceiptRepository, never()).insertWebhook(any(), anyString());
 
-    when(repository.findWebhookHash(payload.eventId())).thenReturn(Optional.of("different-payload-hash"));
+    when(webhookReceiptRepository.findWebhookHash(payload.eventId()))
+        .thenReturn(Optional.of("different-payload-hash"));
     assertEquals("WEBHOOK_EVENT_CONFLICT",
         assertThrows(ApiException.class, () -> receiverService.receive(raw, signed(raw))).code());
   }
@@ -134,8 +138,8 @@ class WebhookServicesTest {
   void aReceiptInsertedByAConcurrentDeliveryIsAnAcknowledgedDuplicateNotAnError() throws Exception {
     ProviderWebhookPayload payload = payload("event-race-01", "PAYMENT_CAPTURED", 12500, NOW);
     byte[] raw = serialize(payload);
-    when(repository.insertWebhook(payload, Hashing.sha256(raw))).thenReturn(false);
-    when(repository.findWebhookHash(payload.eventId()))
+    when(webhookReceiptRepository.insertWebhook(payload, Hashing.sha256(raw))).thenReturn(false);
+    when(webhookReceiptRepository.findWebhookHash(payload.eventId()))
         .thenReturn(Optional.empty(), Optional.of(Hashing.sha256(raw)));
 
     WebhookAck ack = receiverService.receive(raw, signed(raw));
@@ -148,8 +152,8 @@ class WebhookServicesTest {
   void aConcurrentDeliveryWithDifferentBytesForTheSameEventIdIsAConflict() throws Exception {
     ProviderWebhookPayload payload = payload("event-race-02", "PAYMENT_CAPTURED", 12500, NOW);
     byte[] raw = serialize(payload);
-    when(repository.insertWebhook(payload, Hashing.sha256(raw))).thenReturn(false);
-    when(repository.findWebhookHash(payload.eventId()))
+    when(webhookReceiptRepository.insertWebhook(payload, Hashing.sha256(raw))).thenReturn(false);
+    when(webhookReceiptRepository.findWebhookHash(payload.eventId()))
         .thenReturn(Optional.empty(), Optional.of("hash-of-other-bytes"));
 
     ApiException conflict = assertThrows(ApiException.class, () -> receiverService.receive(raw, signed(raw)));
@@ -166,7 +170,7 @@ class WebhookServicesTest {
     assertFalse(delivered.duplicate());
     assertTrue(delivered.signatureVerified());
     assertEquals("DELIVERED", delivered.status());
-    verify(repository).insertWebhook(capture, Hashing.sha256(captureBody));
+    verify(webhookReceiptRepository).insertWebhook(capture, Hashing.sha256(captureBody));
 
     ProviderWebhookPayload refund = payload("event-refunded-01", "PAYMENT_REFUNDED", 2500, NOW);
     byte[] refundBody = serialize(refund);

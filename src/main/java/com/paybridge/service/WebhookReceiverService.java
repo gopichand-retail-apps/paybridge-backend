@@ -6,6 +6,7 @@ import com.paybridge.api.ApiDtos.ProviderWebhookPayload;
 import com.paybridge.api.ApiDtos.WebhookAck;
 import com.paybridge.api.ApiException;
 import com.paybridge.persistence.PaymentRepository;
+import com.paybridge.persistence.WebhookReceiptRepository;
 import java.io.IOException;
 import java.time.Clock;
 import java.time.Duration;
@@ -33,16 +34,19 @@ public class WebhookReceiverService {
   private final ObjectMapper objectMapper;
   private final WebhookSignatureService signatureService;
   private final PaymentRepository paymentRepository;
+  private final WebhookReceiptRepository webhookReceiptRepository;
   private final Clock clock;
 
   public WebhookReceiverService(
       ObjectMapper objectMapper,
       WebhookSignatureService signatureService,
       PaymentRepository paymentRepository,
+      WebhookReceiptRepository webhookReceiptRepository,
       Clock clock) {
     this.objectMapper = objectMapper;
     this.signatureService = signatureService;
     this.paymentRepository = paymentRepository;
+    this.webhookReceiptRepository = webhookReceiptRepository;
     this.clock = clock;
   }
 
@@ -60,7 +64,7 @@ public class WebhookReceiverService {
     ProviderWebhookPayload payload = parsePayload(rawPayload);
     validatePayload(payload);
     String payloadHash = Hashing.sha256(rawPayload);
-    Optional<String> previousHash = paymentRepository.findWebhookHash(payload.eventId());
+    Optional<String> previousHash = webhookReceiptRepository.findWebhookHash(payload.eventId());
     if (previousHash.isPresent()) {
       return acknowledgeRepeat(payload, payloadHash, previousHash.get());
     }
@@ -68,8 +72,8 @@ public class WebhookReceiverService {
     PaymentIntentView intent = paymentRepository.findPayment(payload.intentId(), null)
         .orElseThrow(() -> new ApiException(HttpStatus.NOT_FOUND, "PAYMENT_NOT_FOUND", "Payment was not found"));
     validateAmount(payload, intent);
-    if (!paymentRepository.insertWebhook(payload, payloadHash)) {
-      String winnerHash = paymentRepository.findWebhookHash(payload.eventId()).orElse("");
+    if (!webhookReceiptRepository.insertWebhook(payload, payloadHash)) {
+      String winnerHash = webhookReceiptRepository.findWebhookHash(payload.eventId()).orElse("");
       return acknowledgeRepeat(payload, payloadHash, winnerHash);
     }
     LOGGER.info("eventName=webhook.signature.verified outcome=success");

@@ -30,6 +30,18 @@ class PaymentRepositoryIntegrationTest {
   private PaymentRepository repository;
 
   @Autowired
+  private RefundRepository refundRepository;
+
+  @Autowired
+  private WebhookReceiptRepository webhookReceiptRepository;
+
+  @Autowired
+  private ReconciliationRepository reconciliationRepository;
+
+  @Autowired
+  private AuditRepository auditRepository;
+
+  @Autowired
   private WebhookOutboxRepository outbox;
 
   @Autowired
@@ -107,17 +119,17 @@ class PaymentRepositoryIntegrationTest {
     repository.updateAuthorization(intentId, "AUTHORIZED");
     repository.updateCapture(intentId, 5000);
 
-    assertTrue(repository.updateRefund(intentId, 3000));
-    repository.insertRefund(intentId, 3000, "Partial synthetic refund", "user-operator-01");
+    assertTrue(refundRepository.updateRefund(intentId, 3000));
+    refundRepository.insertRefund(intentId, 3000, "Partial synthetic refund", "user-operator-01");
     assertEquals("PARTIALLY_REFUNDED", repository.findPayment(intentId, null).orElseThrow().status().name());
     assertEquals(3000, repository.findPayment(intentId, null).orElseThrow().refundedAmountMinor());
 
-    assertTrue(repository.updateRefund(intentId, 2000));
-    repository.insertRefund(intentId, 2000, "Final synthetic refund", "user-operator-01");
+    assertTrue(refundRepository.updateRefund(intentId, 2000));
+    refundRepository.insertRefund(intentId, 2000, "Final synthetic refund", "user-operator-01");
     assertEquals("REFUNDED", repository.findPayment(intentId, null).orElseThrow().status().name());
-    assertFalse(repository.updateRefund(intentId, 1));
+    assertFalse(refundRepository.updateRefund(intentId, 1));
 
-    var refunds = repository.findRefunds(intentId);
+    var refunds = refundRepository.findRefunds(intentId);
     assertEquals(2, refunds.size());
     assertEquals(0L, refunds.get(0).remainingAfterMinor());
     assertEquals(2000L, refunds.get(1).remainingAfterMinor());
@@ -132,7 +144,7 @@ class PaymentRepositoryIntegrationTest {
     repository.updateCapture(intentId, 5000);
     String captureEventId = UUID.randomUUID().toString();
     outbox.insert(new OutboxEvent(captureEventId, intentId, "PAYMENT_CAPTURED", 5000, Instant.now(), "{}"));
-    assertEquals(1, repository.countPendingWebhooks(intentId));
+    assertEquals(1, webhookReceiptRepository.countPendingWebhooks(intentId));
     assertEquals(List.of(captureEventId), outbox.findPendingEventIds(intentId));
     String refundEventId = UUID.randomUUID().toString();
 
@@ -140,28 +152,28 @@ class PaymentRepositoryIntegrationTest {
         captureEventId, "PAYMENT_CAPTURED", intentId, 5000, Instant.now());
     ProviderWebhookPayload refund = new ProviderWebhookPayload(
         refundEventId, "PAYMENT_REFUNDED", intentId, 1500, Instant.now());
-    assertTrue(repository.insertWebhook(capture, "a".repeat(64)));
-    assertTrue(repository.insertWebhook(refund, "b".repeat(64)));
-    assertFalse(repository.insertWebhook(capture, "a".repeat(64)));
-    assertFalse(repository.insertWebhook(capture, "c".repeat(64)));
-    assertEquals("a".repeat(64), repository.findWebhookHash(captureEventId).orElseThrow());
-    assertTrue(repository.findWebhookHash("missing-event").isEmpty());
-    assertEquals(5000, repository.sumWebhookAmount(intentId, "PAYMENT_CAPTURED"));
-    assertEquals(1500, repository.sumWebhookAmount(intentId, "PAYMENT_REFUNDED"));
-    assertEquals(0, repository.sumWebhookAmount(intentId, "UNKNOWN_EVENT"));
-    assertEquals(2, repository.findWebhookEvents(null, null, 100).stream()
+    assertTrue(webhookReceiptRepository.insertWebhook(capture, "a".repeat(64)));
+    assertTrue(webhookReceiptRepository.insertWebhook(refund, "b".repeat(64)));
+    assertFalse(webhookReceiptRepository.insertWebhook(capture, "a".repeat(64)));
+    assertFalse(webhookReceiptRepository.insertWebhook(capture, "c".repeat(64)));
+    assertEquals("a".repeat(64), webhookReceiptRepository.findWebhookHash(captureEventId).orElseThrow());
+    assertTrue(webhookReceiptRepository.findWebhookHash("missing-event").isEmpty());
+    assertEquals(5000, webhookReceiptRepository.sumWebhookAmount(intentId, "PAYMENT_CAPTURED"));
+    assertEquals(1500, webhookReceiptRepository.sumWebhookAmount(intentId, "PAYMENT_REFUNDED"));
+    assertEquals(0, webhookReceiptRepository.sumWebhookAmount(intentId, "UNKNOWN_EVENT"));
+    assertEquals(2, webhookReceiptRepository.findWebhookEvents(null, null, 100).stream()
         .filter(event -> event.paymentIntentId().equals(intentId)).count());
-    assertEquals(2, repository.findWebhookEvents("merchant-demo-01", null, 100).stream()
+    assertEquals(2, webhookReceiptRepository.findWebhookEvents("merchant-demo-01", null, 100).stream()
         .filter(event -> event.paymentIntentId().equals(intentId)).count());
-    assertEquals(2, repository.findWebhookEvents(null, intentId, 100).size());
-    assertEquals(2, repository.findWebhookEvents("merchant-demo-01", intentId, 100).size());
-    assertTrue(repository.findWebhookEvents("merchant-demo-02", intentId, 100).isEmpty());
+    assertEquals(2, webhookReceiptRepository.findWebhookEvents(null, intentId, 100).size());
+    assertEquals(2, webhookReceiptRepository.findWebhookEvents("merchant-demo-01", intentId, 100).size());
+    assertTrue(webhookReceiptRepository.findWebhookEvents("merchant-demo-02", intentId, 100).isEmpty());
 
     Instant now = Instant.now();
     outbox.completeAttempt(
         new AttemptRecord(captureEventId, outbox.claimAttempt(captureEventId), now, now, "DELIVERED", null),
         new Disposition("DELIVERED", null));
-    assertEquals(0, repository.countPendingWebhooks(intentId));
+    assertEquals(0, webhookReceiptRepository.countPendingWebhooks(intentId));
     assertTrue(outbox.findPendingEventIds(intentId).isEmpty());
   }
 
@@ -173,24 +185,26 @@ class PaymentRepositoryIntegrationTest {
     repository.updateCapture(northstarId, 4000);
     outbox.insert(new OutboxEvent(
         UUID.randomUUID().toString(), northstarId, "PAYMENT_CAPTURED", 4000, Instant.now(), "{}"));
-    String matchingId = repository.insertReconciliation(northstarId, 4000, 4000, 0, 0, "MATCHED");
-    String mismatchId = repository.insertReconciliation(northstarId, 4000, 3000, 0, 0, "MISMATCH");
+    String matchingId = reconciliationRepository.insertReconciliation(
+        northstarId, 4000, 4000, 0, 0, "MATCHED");
+    String mismatchId = reconciliationRepository.insertReconciliation(
+        northstarId, 4000, 3000, 0, 0, "MISMATCH");
 
-    assertEquals("MATCHED", repository.findReconciliation(matchingId).orElseThrow().result());
-    assertTrue(repository.findReconciliation("missing-reconciliation").isEmpty());
-    assertTrue(repository.findReconciliations("merchant-demo-01", 100).stream()
+    assertEquals("MATCHED", reconciliationRepository.findReconciliation(matchingId).orElseThrow().result());
+    assertTrue(reconciliationRepository.findReconciliation("missing-reconciliation").isEmpty());
+    assertTrue(reconciliationRepository.findReconciliations("merchant-demo-01", 100).stream()
         .anyMatch(row -> row.id().equals(mismatchId)));
-    assertTrue(repository.findReconciliations(null, 100).stream()
+    assertTrue(reconciliationRepository.findReconciliations(null, 100).stream()
         .anyMatch(row -> row.id().equals(matchingId)));
-    assertTrue(repository.findReconciliations("merchant-demo-02", 100).isEmpty());
+    assertTrue(reconciliationRepository.findReconciliations("merchant-demo-02", 100).isEmpty());
 
-    repository.insertAuditEvent(
+    auditRepository.insertAuditEvent(
         "user-merchant-01", "merchant-demo-01", "payment.capture.completed", "payment_intent", northstarId);
-    repository.insertAuditEvent(
+    auditRepository.insertAuditEvent(
         "user-operator-01", null, "payment.reconciliation.completed", "payment_intent", cedarId);
-    assertTrue(repository.findAuditEvents("merchant-demo-01", 100).stream()
+    assertTrue(auditRepository.findAuditEvents("merchant-demo-01", 100).stream()
         .anyMatch(event -> event.merchantId().equals("merchant-demo-01")));
-    assertTrue(repository.findAuditEvents(null, 100).stream()
+    assertTrue(auditRepository.findAuditEvents(null, 100).stream()
         .anyMatch(event -> event.merchantId() == null));
 
     var merchantOverview = repository.overview("merchant-demo-01");

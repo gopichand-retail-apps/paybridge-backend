@@ -6,6 +6,7 @@ import com.paybridge.api.ApiDtos.WebhookDeliveryView;
 import com.paybridge.api.ApiException;
 import com.paybridge.domain.AppRole;
 import com.paybridge.domain.DemoPrincipal;
+import com.paybridge.persistence.AuditRepository;
 import com.paybridge.persistence.PaymentRepository;
 import com.paybridge.persistence.WebhookOutboxRepository;
 import com.paybridge.persistence.WebhookOutboxRepository.DeliveryRecord;
@@ -26,16 +27,19 @@ public class WebhookOperationsService {
   private static final String ENTITY_TYPE = "webhook_delivery";
 
   private final PaymentRepository paymentRepository;
+  private final AuditRepository auditRepository;
   private final WebhookOutboxRepository outbox;
   private final WebhookDeliveryService deliveryService;
   private final Clock clock;
 
   public WebhookOperationsService(
       PaymentRepository paymentRepository,
+      AuditRepository auditRepository,
       WebhookOutboxRepository outbox,
       WebhookDeliveryService deliveryService,
       Clock clock) {
     this.paymentRepository = paymentRepository;
+    this.auditRepository = auditRepository;
     this.outbox = outbox;
     this.deliveryService = deliveryService;
     this.clock = clock;
@@ -51,7 +55,7 @@ public class WebhookOperationsService {
   public WebhookDeliveryView redeliver(DemoPrincipal principal, String intentId, String eventId) {
     PaymentIntentView intent = requireOperatorOwning(principal, intentId, eventId);
     deliveryService.redeliver(eventId);
-    paymentRepository.insertAuditEvent(
+    auditRepository.insertAuditEvent(
         principal.id(), intent.merchantId(), "payment.webhook.redelivered", ENTITY_TYPE, eventId);
     return currentView(intentId, eventId);
   }
@@ -62,7 +66,7 @@ public class WebhookOperationsService {
     if (!outbox.resolve(eventId, principal.id(), reason.trim(), Instant.now(clock))) {
       throw new ApiException(HttpStatus.CONFLICT, "INVALID_WEBHOOK_STATE", "This webhook event cannot be resolved");
     }
-    paymentRepository.insertAuditEvent(
+    auditRepository.insertAuditEvent(
         principal.id(), intent.merchantId(), "payment.webhook.resolved", ENTITY_TYPE, eventId);
     return currentView(intentId, eventId);
   }

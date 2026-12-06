@@ -14,7 +14,7 @@ Use Java 17 and Maven; the POM is the dependency authority. From the full Retail
 
 Health: http://127.0.0.1:5602/actuator/health. Direct startup stores data under `.local/paybridge`; the workspace launcher can select a separate app-owned path. The [API contract](docs/openapi.yaml) and [canonical architecture](docs/architecture.md) describe the existing routes and trust boundaries. The architecture guide is inside this repository.
 
-Known release gaps: No processor is contacted and no funds move. The additional responsive check fails with horizontal overflow; formatting, durable webhook secrets, identity, and hosting still need work.
+Known release gaps: No processor is contacted and no funds move. Durable webhook secrets, identity, and hosting still need work.
 
 Spring Boot 3.5 / Java 17 modular monolith for PayBridge payment orchestration. This API and the React frontend are separate Git repositories.
 
@@ -40,15 +40,18 @@ The test profile uses in-memory H2. JaCoCo reports coverage under `target/site/j
 the verify gate if overall instruction, branch, method, or line coverage is below 90%. JaCoCo's
 instruction counter is used as the bytecode-level statement proxy; no production packages are
 excluded. Critical payment, auth, repository, and webhook classes have explicit 95% instruction,
-branch, line, and method gates where those counters apply. The latest local verification passed
-60 tests with **100% instruction, 99.54% branch, 100% method, and 100% line coverage**. Java
-source and test files are checked against the 120-column policy by `scripts/check-source-lines.sh`,
-which also runs in backend CI.
+branch, line, and method gates where those counters apply (`PaymentRepository`, `RefundRepository`,
+`WebhookReceiptRepository`, `ReconciliationRepository`, `AuditRepository`, `JdbcMapping`, and
+`WebhookOutboxRepository` on the persistence layer). The latest local verification passed
+162 tests with all bundle (90%) and class-level (95%) JaCoCo gates met. Java source and test files
+are checked against the 120-column policy by `scripts/check-source-lines.sh`, which also runs in
+backend CI.
 
-The frontend's isolated Playwright test passed 1/1 in each API-origin mode for the
-create/authorize/capture/webhook/reconcile workflow. It uses separate ports and in-memory H2; it
-does not connect to the configured PostgreSQL profile. The separate backend CI workflow does not
-run the frontend E2E test.
+The frontend's isolated Playwright test passed 13/13 in each API-origin mode (plus 3/3 in the
+workspace acceptance suite), covering create/authorize/capture/webhook/reconcile, lost-reply
+idempotent retries, bounded refunds, delivery receipts, and responsive/keyboard checks. It uses
+separate ports and in-memory H2; it does not connect to the configured PostgreSQL profile. The
+separate backend CI workflow does not run the frontend E2E test.
 
 ## Workspace profiles
 
