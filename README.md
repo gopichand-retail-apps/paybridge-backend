@@ -24,7 +24,7 @@ Prerequisites: JDK 17 and Maven 3.9+. The default local profile uses file-backed
 
 ```sh
 mvn test
-mvn org.springframework.boot:spring-boot-maven-plugin:3.5.6:run
+mvn org.springframework.boot:spring-boot-maven-plugin:3.5.16:run
 ```
 
 The API listens on `http://127.0.0.1:5602`; health is available at `/actuator/health`. H2 data is stored under `.local/` and Flyway applies `src/main/resources/db/migration` on startup. Start `../paybridge-frontend` separately for the UI at `http://127.0.0.1:5601`. The default mock-mode frontend uses its Vite proxy; an explicitly configured API origin connects directly and must match `FRONTEND_ORIGIN` for credentialed CORS.
@@ -100,7 +100,7 @@ export DATABASE_PASSWORD='replace-with-a-secret-from-your-secret-manager'
 export PAYBRIDGE_WEBHOOK_SECRET='at-least-32-random-bytes-from-your-secret-manager'
 export LOCAL_PROFILE_LOGIN_ENABLED=false
 export PAYBRIDGE_ALLOWED_HOSTS='api.example.org'   # extra Host names; 127.0.0.1, localhost and [::1] always pass, "*" is rejected at startup
-mvn org.springframework.boot:spring-boot-maven-plugin:3.5.6:run
+mvn org.springframework.boot:spring-boot-maven-plugin:3.5.16:run
 ```
 
 The local environment used to build this project has no Docker or PostgreSQL server, so the PostgreSQL profile has not been exercised here. H2 is used for local execution and integration tests, not as a production database substitute.
