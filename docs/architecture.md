@@ -258,6 +258,8 @@ Current release limitation: **No processor is contacted and no funds move. Forma
 
 Only the local simulator controls in the current source are implemented. CORS, a role label, and mode selection do not provide a new production identity boundary.
 
+**Host allow-list (PB-R2).** `HostAllowListFilter` is the first filter in the chain, ahead of `RequestIdFilter` and Spring Security, and covers the health endpoint, every API route and the webhook receiver. A request whose Host header is not `127.0.0.1`, `localhost` or `[::1]` (any port) or a name in `PAYBRIDGE_ALLOWED_HOSTS` gets 421 `{"code":"HOST_NOT_ALLOWED"}` with `Cache-Control: no-store`, and no request id, session or audit record. That closes DNS rebinding against the loopback API. `PAYBRIDGE_ALLOWED_HOSTS` is a comma-separated list of host names; `*`, schemes, ports and paths stop startup. A request with no Host header (HTTP/1.0) is judged by the server name the container reports.
+
 Keep private credentials out of public models, browser bundles, logs, URLs, and source archives. No additional runtime network destination or external service is configured. Keep logs limited to the source-defined request/trace and safe aggregate fields. Backups, retention, deletion, and real-user ownership need explicit product/operations decisions before external exposure.
 
 ## 9. Design, accessibility, and platform adapters
@@ -295,6 +297,8 @@ The two Git repositories remain separate. Each owns one maintained README and th
 | PB-01 intent keys (API)          | Same key and request returns the original result, concurrently too; a changed request returns 409; a foreign merchant sees no record | PaymentApplicationService, IdempotencyRaceRetry, PaymentController | Implemented 2026-11-24 | PaymentOverlapIntegrationTest; PaymentWorkflowIntegrationTest | The retry is process-local; no shared admission across instances |
 | PB-02 refund cap and history     | Overlapping refunds never total more than captured; a rejected attempt has no monetary effect; history shows actor, reason, reference, currency, amount and remaining balance | PaymentRepository, PaymentApplicationService, V4 migration | Implemented 2026-11-24 | PaymentOverlapIntegrationTest; RefundHistoryIntegrationTest | Refunds recorded before V4 have no actor or remaining balance |
 | PB-03 delivery receipts          | An event's body and time are fixed when it is queued; every attempt is recorded; failures retry up to 8 times with backoff, then FAILED; operators can redeliver the same bytes or resolve with a reason (one audit event); two concurrent deliveries of one event give one DELIVERED and one DUPLICATE; the replay window applies to the signed time, not the event time | WebhookDeliveryService, WebhookReceiverService, WebhookSignatureService, WebhookRetryPolicy, WebhookOperationsService, WebhookOutboxRepository, V5 migration | Implemented 2026-12-06 | WebhookDeliveryOperationsIntegrationTest; WebhookReceiverConcurrencyIntegrationTest; WebhookAcknowledgementLossIntegrationTest; WebhookOutboxRepositoryTest; WebhookDeliveryServiceTest | Single instance only; PostgreSQL not exercised; legacy PENDING rows serialize their body at first delivery, not at migration |
+| PB-R2 Host allow-list            | A foreign Host gets 421 HOST_NOT_ALLOWED on health, an API route and the receiver; loopback names pass on any port; names in PAYBRIDGE_ALLOWED_HOSTS pass; a wildcard or malformed entry stops startup | src/main/java/com/paybridge/config/HostAllowListFilter.java | Implemented | HostAllowListFilterTest, HostHeaderIntegrationTest | Trusts the Host header the container reports; a reverse proxy must pass the original Host or list its own name. |
+| PB-R6b Spring Boot 3.5.16        | Parent and e2e plugin version match; the test and JaCoCo gates still pass | pom.xml, ../paybridge-frontend/playwright.config.ts | Implemented | mvn test jacoco:check: 162 tests, 0 failures | Newest 3.5.x patch at 2026-12-06; no PostgreSQL run. |
 | Public deployment                | Verified identity, data durability, recovery, and hosted behavior | Existing deployment/API boundaries                          | Needs separate hardening/verification                         | No new hosted evidence                 | Local checks do not establish production readiness                                                                                                                                       |
 
 ## 13. Dated verification and limitations
@@ -305,6 +309,14 @@ Last documentation review: **2026-11-09**. The checks below distinguish document
 - New application tests/builds, coverage, dependency audits, browser/device accessibility/performance, hosted CI, and Vercel deployment: **not rerun for the documentation updates**.
 - Frontend production builds passed on 2026-11-09 with Node 24.15.0. Build success does not establish that all application quality gates pass.
 - Outstanding baseline limit: No processor is contacted and no funds move. Formatting, durable webhook secrets, identity, and hosting still need work. The additional responsive check that failed at baseline passed on 2026-11-24 after PB-04.
+
+### Round C slice PB-03, PB-R2, PB-R6 (2026-12-06)
+
+Branch `feature/pb-03-delivery-receipts` from `main` at `e35811c`, workspace Node 24.15.0 and Maven 3.9.16 on JDK 21 (project target Java 17), isolated in-memory H2.
+
+- `mvn -B -q -Dspring.profiles.active=test test jacoco:report@report jacoco:check@check`: exit 0, **162 tests, 0 failures, 0 errors, 0 skipped**, JaCoCo gates met (90% bundle, 95% critical classes) on Spring Boot 3.5.16. `sh scripts/check-source-lines.sh`: exit 0.
+- Not run: PostgreSQL (the postgres profile and its Flyway V5 on PostgreSQL), more than one API instance (two sweepers or two receivers racing on one database), hosted CI. The apply-once receipt and the claim of an attempt number are written to hold across instances on a database with a unique key, but only H2 was exercised.
+- The owner's local H2 file migrates to V5 on the API's next restart; a running API started before this change still uses the old jar.
 
 ### Stage B slice PB-01, PB-02, PB-04 (2026-11-24)
 

@@ -2,7 +2,10 @@ openapi: 3.1.0
 info:
   title: PayBridge API
   version: 0.1.0
-  description: Synthetic payment orchestration API. No real payments or card data are supported.
+  description: >-
+    Synthetic payment orchestration API. No real payments or card data are supported. Every route, including health
+    and the webhook receiver, answers 421 HOST_NOT_ALLOWED when the Host header is not 127.0.0.1, localhost or [::1]
+    (any port) or a name listed in PAYBRIDGE_ALLOWED_HOSTS.
 servers:
   - url: http://127.0.0.1:5602
     description: Local H2 profile
@@ -707,3 +710,14 @@ components:
       description: Resource not found in the caller's scope
     Conflict:
       description: Invalid state transition, duplicate conflict, or amount invariant failure
+    HostNotAllowed:
+      description: The Host header is not an allowed name. Sent before authentication, with Cache-Control no-store.
+      content:
+        application/json:
+          schema:
+            type: object
+            required: [code]
+            properties:
+              code:
+                type: string
+                enum: [HOST_NOT_ALLOWED]
