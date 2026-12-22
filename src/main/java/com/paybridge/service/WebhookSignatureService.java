@@ -4,6 +4,7 @@ import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
 import java.security.SecureRandom;
 import java.util.HexFormat;
+import java.util.OptionalLong;
 import javax.crypto.Mac;
 import javax.crypto.spec.SecretKeySpec;
 import org.springframework.beans.factory.annotation.Value;
@@ -12,6 +13,8 @@ import org.springframework.stereotype.Component;
 @Component
 public class WebhookSignatureService {
   private static final String HMAC_ALGORITHM = "HmacSHA256";
+  private static final String TIMESTAMP_PREFIX = "t=";
+  private static final String MAC_PREFIX = "v1=";
   private final byte[] key;
 
   public WebhookSignatureService(
@@ -31,25 +34,36 @@ public class WebhookSignatureService {
     }
   }
 
-  public String sign(byte[] payload) {
+  /** Returns the header value "t=&lt;unix seconds&gt;,v1=&lt;hex HMAC-SHA256 of t + "." + body&gt;". */
+  public String sign(byte[] payload, long timestampSeconds) {
+    return "t=" + timestampSeconds + ",v1=" + HexFormat.of().formatHex(mac(payload, timestampSeconds));
+  }
+
+  /** Returns the signed timestamp when the header carries a valid MAC for this body, otherwise empty. */
+  public OptionalLong verify(byte[] payload, String header) {
+    if (header == null) return OptionalLong.empty();
+    String[] parts = header.split(",", -1);
+    if (parts.length != 2 || !parts[0].startsWith(TIMESTAMP_PREFIX) || !parts[1].startsWith(MAC_PREFIX)) {
+      return OptionalLong.empty();
+    }
     try {
-      Mac mac = Mac.getInstance(HMAC_ALGORITHM);
-      mac.init(new SecretKeySpec(key, HMAC_ALGORITHM));
-      return "sha256=" + HexFormat.of().formatHex(mac.doFinal(payload));
-    } catch (Exception exception) {
-      throw new IllegalStateException("Webhook signing is unavailable", exception);
+      long timestamp = Long.parseLong(parts[0].substring(TIMESTAMP_PREFIX.length()));
+      byte[] provided = HexFormat.of().parseHex(parts[1].substring(MAC_PREFIX.length()));
+      boolean valid = MessageDigest.isEqual(mac(payload, timestamp), provided);
+      return valid ? OptionalLong.of(timestamp) : OptionalLong.empty();
+    } catch (IllegalArgumentException exception) {
+      return OptionalLong.empty();
     }
   }
 
-  public boolean verify(byte[] payload, String signature) {
-    if (signature == null || !signature.startsWith("sha256=")) return false;
+  private byte[] mac(byte[] payload, long timestampSeconds) {
     try {
-      byte[] provided = HexFormat.of().parseHex(signature.substring("sha256=".length()));
-      String expectedHex = sign(payload).substring("sha256=".length());
-      byte[] expected = HexFormat.of().parseHex(expectedHex);
-      return MessageDigest.isEqual(expected, provided);
-    } catch (IllegalArgumentException exception) {
-      return false;
+      Mac mac = Mac.getInstance(HMAC_ALGORITHM);
+      mac.init(new SecretKeySpec(key, HMAC_ALGORITHM));
+      mac.update((timestampSeconds + ".").getBytes(StandardCharsets.UTF_8));
+      return mac.doFinal(payload);
+    } catch (Exception exception) {
+      throw new IllegalStateException("Webhook signing is unavailable", exception);
     }
   }
 }

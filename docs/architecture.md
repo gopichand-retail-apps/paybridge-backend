@@ -83,7 +83,7 @@ The API is the data authority, but only the identity/ownership controls actually
 | [src/main/java/com/paybridge/api/AuthController.java](../src/main/java/com/paybridge/api/AuthController.java)<br>[src/main/java/com/paybridge/api/ClientTelemetryController.java](../src/main/java/com/paybridge/api/ClientTelemetryController.java)<br>[src/main/java/com/paybridge/api/OperationsController.java](../src/main/java/com/paybridge/api/OperationsController.java)                                             | HTTP adapters and public request handling                                    |
 | [src/main/java/com/paybridge/service/PaymentApplicationService.java](../src/main/java/com/paybridge/service/PaymentApplicationService.java)<br>[src/main/java/com/paybridge/service/WebhookDeliveryService.java](../src/main/java/com/paybridge/service/WebhookDeliveryService.java)<br>[src/main/java/com/paybridge/service/WebhookReceiverService.java](../src/main/java/com/paybridge/service/WebhookReceiverService.java) | Application/domain services; verify individual transaction/permission owners |
 | [src/main/java/com/paybridge/service/IdempotencyRaceRetry.java](../src/main/java/com/paybridge/service/IdempotencyRaceRetry.java) | Re-runs an idempotent write once, outside its transaction, after it lost a same-key race |
-| [src/main/java/com/paybridge/persistence/PaymentRepository.java](../src/main/java/com/paybridge/persistence/PaymentRepository.java)                                                                                                                                                                                                                                                                                           | Persistence boundary and queries                                             |
+| [src/main/java/com/paybridge/persistence/PaymentRepository.java](../src/main/java/com/paybridge/persistence/PaymentRepository.java)<br>[src/main/java/com/paybridge/persistence/RefundRepository.java](../src/main/java/com/paybridge/persistence/RefundRepository.java)<br>[src/main/java/com/paybridge/persistence/WebhookReceiptRepository.java](../src/main/java/com/paybridge/persistence/WebhookReceiptRepository.java)<br>[src/main/java/com/paybridge/persistence/ReconciliationRepository.java](../src/main/java/com/paybridge/persistence/ReconciliationRepository.java)<br>[src/main/java/com/paybridge/persistence/AuditRepository.java](../src/main/java/com/paybridge/persistence/AuditRepository.java)<br>[src/main/java/com/paybridge/persistence/JdbcMapping.java](../src/main/java/com/paybridge/persistence/JdbcMapping.java)<br>[src/main/java/com/paybridge/persistence/WebhookOutboxRepository.java](../src/main/java/com/paybridge/persistence/WebhookOutboxRepository.java) | Aggregate persistence boundaries (intents/overview, refunds, webhook receipts, reconciliations, audit, shared JDBC mapping, and webhook outbox) |
 | [src/main/java/com/paybridge/config/SecurityConfig.java](../src/main/java/com/paybridge/config/SecurityConfig.java)                                                                                                                                                                                                                                                                                                           | Security/session configuration and synthetic identity                        |
 | [src/main/java/com/paybridge/api/ApiExceptionHandler.java](../src/main/java/com/paybridge/api/ApiExceptionHandler.java)<br>[src/main/java/com/paybridge/config/RequestCompletionFilter.java](../src/main/java/com/paybridge/config/RequestCompletionFilter.java)                                                                                                                                                              | Safe error handling and request logging                                      |
 | [src/main/resources/db/migration/V1__core_schema.sql](../src/main/resources/db/migration/V1__core_schema.sql)<br>[src/main/resources/db/migration/V2__synthetic_demo_data.sql](../src/main/resources/db/migration/V2__synthetic_demo_data.sql)<br>[src/main/resources/db/migration/V3__normalize_merchant_display_names.sql](../src/main/resources/db/migration/V3__normalize_merchant_display_names.sql)<br>[src/main/resources/db/migration/V4__refund_actor_and_remaining_balance.sql](../src/main/resources/db/migration/V4__refund_actor_and_remaining_balance.sql)                     | Ordered Flyway schema/seed migrations                                        |
@@ -158,8 +158,9 @@ sequenceDiagram
   API-->>UI: Updated intent
   Merchant->>UI: Deliver pending webhook
   UI->>API: POST webhook-deliveries
-  API->>Hook: HMAC-sign exact serialized payload and receive
-  Hook->>DB: Verify signature and deduplicate event
+  API->>Hook: Stored bytes, PayBridge-Signature t=now,v1=HMAC(t.body)
+  Hook->>DB: Verify, then insert the receipt once (duplicate bytes acknowledged, changed bytes 409)
+  API->>DB: Record the attempt and the event's new status
   Operator->>UI: Reconcile intent
   UI->>API: POST reconcile + idempotency key
   API->>DB: Compare amounts and save reconciliation/audit record
@@ -179,6 +180,7 @@ erDiagram
   PAYMENT_INTENT ||--o{ PAYMENT_CAPTURE : captures
   PAYMENT_INTENT ||--o{ PAYMENT_REFUND : refunds
   PAYMENT_INTENT ||--o{ WEBHOOK_OUTBOX : publishes
+  WEBHOOK_OUTBOX ||--o{ WEBHOOK_DELIVERY_ATTEMPT : records
   PAYMENT_INTENT ||--o{ WEBHOOK_EVENT : receives
   PAYMENT_INTENT ||--o{ RECONCILIATION : reconciles
   PAYMENT_INTENT ||--o{ IDEMPOTENCY_RECORD : protects
@@ -193,17 +195,70 @@ Money is represented as integer minor units with USD enforced by validation and 
 
 A refund runs in one transaction in this order: the guarded `UPDATE payment_intents ... WHERE captured_amount_minor - refunded_amount_minor >= :amount` first, then the refund row, the outbox event, the idempotency record and the audit event. The update takes the row lock, so two overlapping refunds serialize on the intent: the second re-evaluates the guard after the first commits and is rejected with `REFUND_EXCEEDS_CAPTURE`. A rejected attempt returns before anything else is written. `remaining_after_minor` is read from the locked row after the update, so it is exact under overlap. `ck_payment_intent_refund` (`refunded <= captured`) remains as a second, independent barrier.
 
+### Webhook delivery lifecycle (PB-03)
+
+`webhook_outbox` (migration V5) holds the event exactly as it will be signed: `payload_json` and `occurred_at` are written once when the capture or refund commits and are never rebuilt, so a retry carries the same bytes. Only the delivery timestamp changes: each attempt signs `t + "." + body` with the current time, and the receiver's five-minute replay window applies to that `t`, not to `occurred_at`. `webhook_delivery_attempts` keeps one row per attempt (`UNIQUE(event_id, attempt_no)`) with outcome `DELIVERED`, `DUPLICATE`, `REJECTED` or `ERROR`.
+
+```mermaid
+stateDiagram-v2
+  [*] --> PENDING: capture or refund commits the outbox row
+  PENDING --> DELIVERED: attempt acknowledged (DELIVERED or DUPLICATE)
+  PENDING --> PENDING: attempt failed, fewer than 8 made, next_attempt_at set
+  PENDING --> FAILED: eighth attempt failed
+  PENDING --> RESOLVED: operator resolves with a reason
+  FAILED --> DELIVERED: operator redelivers and it succeeds
+  FAILED --> RESOLVED: operator resolves with a reason
+  DELIVERED --> [*]
+  RESOLVED --> [*]
+```
+
+```mermaid
+sequenceDiagram
+  participant Caller as Operator, merchant or sweeper
+  participant Delivery as WebhookDeliveryService
+  participant Outbox as webhook_outbox and attempts
+  participant Receiver as WebhookReceiverService
+  participant Receipts as webhook_events
+
+  Caller->>Delivery: deliver or redeliver an event
+  Delivery->>Outbox: claim the next attempt number (atomic increment)
+  Delivery->>Receiver: stored bytes and PayBridge-Signature t=now,v1=HMAC
+  Receiver->>Receipts: INSERT receipt ON CONFLICT DO NOTHING
+  alt receipt inserted
+    Receiver-->>Delivery: DELIVERED
+  else receipt already exists
+    Receiver->>Receipts: read stored payload hash
+    Receiver-->>Delivery: DUPLICATE for the same bytes, 409 WEBHOOK_EVENT_CONFLICT otherwise
+  end
+  Delivery->>Outbox: attempt row and new status in one transaction
+  Note over Delivery,Outbox: If that write fails the attempt is recorded as ERROR ACK_FAILED and retried. The receipt already exists, so the retry is acknowledged as DUPLICATE and the projection is applied once.
+```
+
+**Retry.** A failed attempt (rejected by the receiver, a server-side error, or a lost acknowledgement) leaves the event `PENDING` with `next_attempt_at` set to the attempt's finish time plus a delay of 30 s doubling to at most 30 min, with jitter that keeps between half and all of the delay (`WebhookRetryPolicy`, on the injected `Clock`). The eighth failed attempt marks the event `FAILED`. `WebhookRetrySweeper` retries only events that already failed once and are due, at most 20 per run; `paybridge.webhook.sweep.enabled=false` switches it off (the test profile does). A new event is not sent until a merchant or operator delivers it, as before. Manual delivery ignores `next_attempt_at`.
+
+**Resolution.** An operator can redeliver a `PENDING` or `FAILED` event (the same bytes, a new attempt) or resolve it with a reason (4 to 160 characters). Resolving records who, when and why and writes one audit event; it does not deliver the event, so reconciliation still compares delivered receipts and a resolved event whose amount was never delivered keeps showing a mismatch. `DELIVERED` and `RESOLVED` events answer 409 to both actions. Both actions are OPERATOR only and scoped like the payment (another merchant's payment is 404).
+
+**Apply once.** The receiver inserts the receipt with `ON CONFLICT DO NOTHING`. The caller that inserted it returns `DELIVERED`; any other caller re-reads the stored hash and returns `DUPLICATE` for the same bytes or 409 for different bytes, so two concurrent deliveries of one event never produce a 500. The receiver never writes the payment's status, so a late older event cannot move a payment backwards.
+
+**Legacy rows.** V5 keeps every V4 row. A `PENDING` event queued before V5 has `occurred_at = created_at` and no stored body; its body is serialized once on its first delivery and then kept. The migration rebuilds `webhook_outbox` because V1's status check has no name that is portable across H2 and PostgreSQL.
+
+**Not covered.** Two API instances would both sweep: attempt numbers stay distinct and the receipt is applied once, but the same event may be sent twice. Delivery to other applications is out of scope; the receiver is in-process.
+
 ## 7. API and internal contracts
 
 The repository contract is [docs/openapi.yaml](../docs/openapi.yaml). Keep public paths, status/error envelopes, headers, payload validation, and compatibility tied to that source.
 
 Requests must use the implemented routes and validation. PB-02 adds one additive read route, `GET /api/v1/payment-intents/{intentId}/refunds`, which returns the refund history newest first together with the captured, refunded and remaining refundable amounts. It reuses the intent scope check: a merchant sees only its own intents, another merchant's intent returns 404, and an unauthenticated caller receives 401. Existing routes, payloads, status codes and webhook events are unchanged.
 
+PB-03 adds `GET /api/v1/payment-intents/{intentId}/webhook-deliveries` (status, attempts and next retry per event) and two OPERATOR-only commands, `POST .../webhook-deliveries/{eventId}/redeliver` and `POST .../webhook-deliveries/{eventId}/resolve`. It also changes the receiver's signature header from `X-PayBridge-Signature: sha256=<hex>` to `PayBridge-Signature: t=<unix seconds>,v1=<hex HMAC-SHA256 of t + "." + body>`; the receiver is in-process, so there are no other senders.
+
 ## 8. Security, privacy, and egress
 
 Current release limitation: **No processor is contacted and no funds move. Formatting, durable webhook secrets, identity, and hosting still need work. The additional responsive check that failed at baseline passed on 2026-11-24 after PB-04.**
 
 Only the local simulator controls in the current source are implemented. CORS, a role label, and mode selection do not provide a new production identity boundary.
+
+**Host allow-list (PB-R2).** `HostAllowListFilter` is the first filter in the chain, ahead of `RequestIdFilter` and Spring Security, and covers the health endpoint, every API route and the webhook receiver. A request whose Host header is not `127.0.0.1`, `localhost` or `[::1]` (any port) or a name in `PAYBRIDGE_ALLOWED_HOSTS` gets 421 `{"code":"HOST_NOT_ALLOWED"}` with `Cache-Control: no-store`, and no request id, session or audit record. That closes DNS rebinding against the loopback API. `PAYBRIDGE_ALLOWED_HOSTS` is a comma-separated list of host names; `*`, schemes, ports and paths stop startup. A request with no Host header (HTTP/1.0) is judged by the server name the container reports.
 
 Keep private credentials out of public models, browser bundles, logs, URLs, and source archives. No additional runtime network destination or external service is configured. Keep logs limited to the source-defined request/trace and safe aggregate fields. Backups, retention, deletion, and real-user ownership need explicit product/operations decisions before external exposure.
 
@@ -228,8 +283,9 @@ CI configuration is listed in section 3. Run the configured checks before mergin
 - **State machine and money invariants:** only permitted transitions are accepted; captured/refunded totals remain bounded; all money uses integer minor units and USD.
 - **Idempotent commands:** create/authorize/capture/void/refund/reconcile bind keys to request hashes. Same-payload retries return prior results; conflicting key reuse does not repeat the operation.
 - **Same-key races (PB-01):** two overlapping requests with one key can both pass the replay check. The loser fails on the unique constraint or a guarded update and rolls back completely. `PaymentController` runs each keyed write through `IdempotencyRaceRetry`, outside the `@Transactional` boundary, which re-runs it once; the second attempt sees the winner's committed record and replays its result. Only `DuplicateKeyException` and a 409 `PAYMENT_STATE_CONFLICT` or `INVALID_PAYMENT_TRANSITION` are retried. Business rejections such as `REFUND_EXCEEDS_CAPTURE`, and a second loss, are returned unchanged.
-- **Transactional outbox and receiver dedupe:** capture/refund state and outbox records commit atomically; signed in-process delivery is verified and event IDs are deduplicated before reconciliation reads them.
+- **Transactional outbox and apply-once receipts (PB-03):** capture/refund state and the outbox row, with its frozen body, commit atomically; delivery is signed per attempt, every attempt is recorded, and the receipt is inserted at most once per event ID (a unique-key conflict is a duplicate acknowledgement, not an error) before reconciliation reads it.
 - **Authorization and audit:** the API derives role/principal from the server session, scopes merchants, rejects auditor mutations, and records allowlisted audit events. The UI is not an authorization boundary.
+- **Aggregate repository split within shared service transactions (PB-D1):** persistence is organized by aggregate (`PaymentRepository`, `RefundRepository`, `WebhookReceiptRepository`, `ReconciliationRepository`, `AuditRepository`, `WebhookOutboxRepository`, and package-private `JdbcMapping`) while `@Transactional` remains on `PaymentApplicationService`, `WebhookOperationsService`, and `WebhookReceiverService`. All repositories share Spring's `JdbcTemplate` / `DataSourceTransactionManager` connection, so splitting aggregates does not fragment any transaction boundary (including `RefundRepository.updateRefund` locking `payment_intents` before `RefundRepository.insertRefund` reads the locked balance in `PaymentApplicationService.refund`).
 
 The two Git repositories remain separate. Each owns one maintained README and this repository-local architecture guide. Shared application behavior may be described here for contract context, but implementation changes belong to the owning source module.
 
@@ -241,6 +297,10 @@ The two Git repositories remain separate. Each owns one maintained README and th
 | API composition and domain state | Preserve existing workflows and failure states                    | src/main/java/com/paybridge/api/ApiDtos.java and source map | Implemented; application verification limits are listed below | Current source and existing app design | No processor is contacted and no funds move. Formatting, durable webhook secrets, identity, and hosting still need work. The additional responsive check that failed at baseline passed on 2026-11-24 after PB-04. |
 | PB-01 intent keys (API)          | Same key and request returns the original result, concurrently too; a changed request returns 409; a foreign merchant sees no record | PaymentApplicationService, IdempotencyRaceRetry, PaymentController | Implemented 2026-11-24 | PaymentOverlapIntegrationTest; PaymentWorkflowIntegrationTest | The retry is process-local; no shared admission across instances |
 | PB-02 refund cap and history     | Overlapping refunds never total more than captured; a rejected attempt has no monetary effect; history shows actor, reason, reference, currency, amount and remaining balance | PaymentRepository, PaymentApplicationService, V4 migration | Implemented 2026-11-24 | PaymentOverlapIntegrationTest; RefundHistoryIntegrationTest | Refunds recorded before V4 have no actor or remaining balance |
+| PB-03 delivery receipts          | An event's body and time are fixed when it is queued; every attempt is recorded; failures retry up to 8 times with backoff, then FAILED; operators can redeliver the same bytes or resolve with a reason (one audit event); two concurrent deliveries of one event give one DELIVERED and one DUPLICATE; the replay window applies to the signed time, not the event time | WebhookDeliveryService, WebhookReceiverService, WebhookSignatureService, WebhookRetryPolicy, WebhookOperationsService, WebhookOutboxRepository, V5 migration | Implemented 2026-12-06 | WebhookDeliveryOperationsIntegrationTest; WebhookReceiverConcurrencyIntegrationTest; WebhookAcknowledgementLossIntegrationTest; WebhookOutboxRepositoryTest; WebhookDeliveryServiceTest | Single instance only; PostgreSQL not exercised; legacy PENDING rows serialize their body at first delivery, not at migration |
+| PB-R2 Host allow-list            | A foreign Host gets 421 HOST_NOT_ALLOWED on health, an API route and the receiver; loopback names pass on any port; names in PAYBRIDGE_ALLOWED_HOSTS pass; a wildcard or malformed entry stops startup | src/main/java/com/paybridge/config/HostAllowListFilter.java | Implemented | HostAllowListFilterTest, HostHeaderIntegrationTest | Trusts the Host header the container reports; a reverse proxy must pass the original Host or list its own name. |
+| PB-R6b Spring Boot 3.5.16        | Parent and e2e plugin version match; the test and JaCoCo gates still pass | pom.xml, ../paybridge-frontend/playwright.config.ts | Implemented | mvn test jacoco:check: 162 tests, 0 failures | Newest 3.5.x patch at 2026-12-06; no PostgreSQL run. |
+| PB-D1 repository split           | `PaymentRepository` split by aggregate under 300 lines per file with no fragmented transaction boundary and all 95% JaCoCo class gates kept | PaymentRepository, RefundRepository, WebhookReceiptRepository, ReconciliationRepository, AuditRepository, JdbcMapping, pom.xml | Implemented 2026-12-06 | `mvn -B -Dspring.profiles.active=test verify`: 162 tests, 80 classes analyzed, JaCoCo gates met; `check-source-lines.sh` exit 0 | Single instance only; PostgreSQL not exercised. |
 | Public deployment                | Verified identity, data durability, recovery, and hosted behavior | Existing deployment/API boundaries                          | Needs separate hardening/verification                         | No new hosted evidence                 | Local checks do not establish production readiness                                                                                                                                       |
 
 ## 13. Dated verification and limitations
@@ -251,6 +311,21 @@ Last documentation review: **2026-11-09**. The checks below distinguish document
 - New application tests/builds, coverage, dependency audits, browser/device accessibility/performance, hosted CI, and Vercel deployment: **not rerun for the documentation updates**.
 - Frontend production builds passed on 2026-11-09 with Node 24.15.0. Build success does not establish that all application quality gates pass.
 - Outstanding baseline limit: No processor is contacted and no funds move. Formatting, durable webhook secrets, identity, and hosting still need work. The additional responsive check that failed at baseline passed on 2026-11-24 after PB-04.
+
+### Round D follow-up PB-D1 (2026-12-06)
+
+Branch `feature/pb-03-delivery-receipts` (continuing from `70d5dc0`), Maven 3.9.16 on JDK 21 (project target Java 17), isolated in-memory H2.
+
+- Split `PaymentRepository.java` (480 lines) by aggregate into `PaymentRepository.java` (242 lines: intents, idempotency, attempts, captures, void, overview), `RefundRepository.java` (73 lines), `WebhookReceiptRepository.java` (78 lines), `ReconciliationRepository.java` (78 lines), `AuditRepository.java` (52 lines), and `JdbcMapping.java` (43 lines), and split `PaymentApplicationServiceTest.java` (422 lines) into `PaymentApplicationServiceTest.java` (315 lines) and `PaymentApplicationServiceReconcileTest.java` (200 lines). Added all five new persistence classes to both 95% JaCoCo class-gate rules in `pom.xml`.
+- `mvn -B -Dspring.profiles.active=test verify`: exit 0, **162 tests, 0 failures, 0 errors, 0 skipped**, 80 classes analyzed, all bundle (90%) and critical-class (95%) JaCoCo gates met. `sh scripts/check-source-lines.sh`: exit 0.
+
+### Round C slice PB-03, PB-R2, PB-R6 (2026-12-06)
+
+Branch `feature/pb-03-delivery-receipts` from `main` at `e35811c`, workspace Node 24.15.0 and Maven 3.9.16 on JDK 21 (project target Java 17), isolated in-memory H2.
+
+- `mvn -B -q -Dspring.profiles.active=test test jacoco:report@report jacoco:check@check`: exit 0, **162 tests, 0 failures, 0 errors, 0 skipped**, JaCoCo gates met (90% bundle, 95% critical classes) on Spring Boot 3.5.16. `sh scripts/check-source-lines.sh`: exit 0.
+- Not run: PostgreSQL (the postgres profile and its Flyway V5 on PostgreSQL), more than one API instance (two sweepers or two receivers racing on one database), hosted CI. The apply-once receipt and the claim of an attempt number are written to hold across instances on a database with a unique key, but only H2 was exercised.
+- The owner's local H2 file migrates to V5 on the API's next restart; a running API started before this change still uses the old jar.
 
 ### Stage B slice PB-01, PB-02, PB-04 (2026-11-24)
 

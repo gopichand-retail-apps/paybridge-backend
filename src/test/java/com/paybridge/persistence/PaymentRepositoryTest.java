@@ -18,16 +18,15 @@ import java.util.concurrent.atomic.AtomicInteger;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.springframework.jdbc.core.JdbcTemplate;
-import org.springframework.test.util.ReflectionTestUtils;
 
 class PaymentRepositoryTest {
   private JdbcTemplate jdbcTemplate;
-  private PaymentRepository repository;
+  private WebhookReceiptRepository webhookReceiptRepository;
 
   @BeforeEach
   void setUp() {
     jdbcTemplate = mock(JdbcTemplate.class);
-    repository = new PaymentRepository(jdbcTemplate);
+    webhookReceiptRepository = new WebhookReceiptRepository(jdbcTemplate);
   }
 
   @Test
@@ -35,12 +34,9 @@ class PaymentRepositoryTest {
     when(jdbcTemplate.queryForObject(anyString(), eq(Long.class), any(Object[].class)))
         .thenReturn(null);
 
-    assertEquals(0L, repository.sumWebhookAmount("intent-1", "PAYMENT_CAPTURED"));
-    assertEquals(0L, repository.countPendingWebhooks("intent-1"));
-
-    Long count = ReflectionTestUtils.invokeMethod(
-        repository, "count", "SELECT COUNT(*)", (Object) new Object[0]);
-    assertEquals(0L, count);
+    assertEquals(0L, webhookReceiptRepository.sumWebhookAmount("intent-1", "PAYMENT_CAPTURED"));
+    assertEquals(0L, webhookReceiptRepository.countPendingWebhooks("intent-1"));
+    assertEquals(0L, JdbcMapping.count(jdbcTemplate, "SELECT COUNT(*)"));
   }
 
   @Test
@@ -52,15 +48,9 @@ class PaymentRepositoryTest {
     AtomicInteger index = new AtomicInteger();
     when(resultSet.getObject("value")).thenAnswer(invocation -> values.get(index.getAndIncrement()));
 
-    assertNull(ReflectionTestUtils.invokeMethod(repository, "timestamp", resultSet, "value"));
-    assertEquals(
-        offsetDateTime.toInstant().toString(),
-        ReflectionTestUtils.invokeMethod(repository, "timestamp", resultSet, "value"));
-    assertEquals(
-        timestamp.toInstant().toString(),
-        ReflectionTestUtils.invokeMethod(repository, "timestamp", resultSet, "value"));
-    assertEquals(
-        "database-time",
-        ReflectionTestUtils.invokeMethod(repository, "timestamp", resultSet, "value"));
+    assertNull(JdbcMapping.timestamp(resultSet, "value"));
+    assertEquals(offsetDateTime.toInstant().toString(), JdbcMapping.timestamp(resultSet, "value"));
+    assertEquals(timestamp.toInstant().toString(), JdbcMapping.timestamp(resultSet, "value"));
+    assertEquals("database-time", JdbcMapping.timestamp(resultSet, "value"));
   }
 }

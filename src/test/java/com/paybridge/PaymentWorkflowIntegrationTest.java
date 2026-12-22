@@ -18,7 +18,7 @@ import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.
 
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
-import com.paybridge.persistence.PaymentRepository;
+import com.paybridge.persistence.RefundRepository;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
@@ -48,8 +48,8 @@ class PaymentWorkflowIntegrationTest {
   @Autowired
   private JdbcTemplate jdbcTemplate;
 
-    @Autowired
-    private PaymentRepository paymentRepository;
+  @Autowired
+  private RefundRepository refundRepository;
 
   @Test
   void exposesCsrfBootstrapAndWorkspaceProfilesBeforeLogin() throws Exception {
@@ -288,7 +288,7 @@ class PaymentWorkflowIntegrationTest {
             var update = (java.util.concurrent.Callable<Boolean>) () -> {
                 ready.countDown();
                 assertTrue(start.await(5, TimeUnit.SECONDS));
-                return paymentRepository.updateRefund(intentId, 7_000);
+                return refundRepository.updateRefund(intentId, 7_000);
             };
             var first = executor.submit(update);
             var second = executor.submit(update);
@@ -321,7 +321,7 @@ class PaymentWorkflowIntegrationTest {
 
     mockMvc.perform(post("/api/v1/webhooks/receiver")
             .contentType(MediaType.APPLICATION_JSON)
-            .header("X-PayBridge-Signature", "sha256=00")
+            .header("PayBridge-Signature", "t=1,v1=00")
             .content("{\"eventId\":\"event-1\"}"))
         .andExpect(status().isUnauthorized())
         .andExpect(jsonPath("$.error.code", equalTo("INVALID_WEBHOOK_SIGNATURE")));

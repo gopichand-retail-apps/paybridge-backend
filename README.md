@@ -14,7 +14,7 @@ Use Java 17 and Maven; the POM is the dependency authority. From the full Retail
 
 Health: http://127.0.0.1:5602/actuator/health. Direct startup stores data under `.local/paybridge`; the workspace launcher can select a separate app-owned path. The [API contract](docs/openapi.yaml) and [canonical architecture](docs/architecture.md) describe the existing routes and trust boundaries. The architecture guide is inside this repository.
 
-Known release gaps: No processor is contacted and no funds move. The additional responsive check fails with horizontal overflow; formatting, durable webhook secrets, identity, and hosting still need work.
+Known release gaps: No processor is contacted and no funds move. Durable webhook secrets, identity, and hosting still need work.
 
 Spring Boot 3.5 / Java 17 modular monolith for PayBridge payment orchestration. This API and the React frontend are separate Git repositories.
 
@@ -24,7 +24,7 @@ Prerequisites: JDK 17 and Maven 3.9+. The default local profile uses file-backed
 
 ```sh
 mvn test
-mvn org.springframework.boot:spring-boot-maven-plugin:3.5.6:run
+mvn org.springframework.boot:spring-boot-maven-plugin:3.5.16:run
 ```
 
 The API listens on `http://127.0.0.1:5602`; health is available at `/actuator/health`. H2 data is stored under `.local/` and Flyway applies `src/main/resources/db/migration` on startup. Start `../paybridge-frontend` separately for the UI at `http://127.0.0.1:5601`. The default mock-mode frontend uses its Vite proxy; an explicitly configured API origin connects directly and must match `FRONTEND_ORIGIN` for credentialed CORS.
@@ -40,15 +40,18 @@ The test profile uses in-memory H2. JaCoCo reports coverage under `target/site/j
 the verify gate if overall instruction, branch, method, or line coverage is below 90%. JaCoCo's
 instruction counter is used as the bytecode-level statement proxy; no production packages are
 excluded. Critical payment, auth, repository, and webhook classes have explicit 95% instruction,
-branch, line, and method gates where those counters apply. The latest local verification passed
-60 tests with **100% instruction, 99.54% branch, 100% method, and 100% line coverage**. Java
-source and test files are checked against the 120-column policy by `scripts/check-source-lines.sh`,
-which also runs in backend CI.
+branch, line, and method gates where those counters apply (`PaymentRepository`, `RefundRepository`,
+`WebhookReceiptRepository`, `ReconciliationRepository`, `AuditRepository`, `JdbcMapping`, and
+`WebhookOutboxRepository` on the persistence layer). The latest local verification passed
+162 tests with all bundle (90%) and class-level (95%) JaCoCo gates met. Java source and test files
+are checked against the 120-column policy by `scripts/check-source-lines.sh`, which also runs in
+backend CI.
 
-The frontend's isolated Playwright test passed 1/1 in each API-origin mode for the
-create/authorize/capture/webhook/reconcile workflow. It uses separate ports and in-memory H2; it
-does not connect to the configured PostgreSQL profile. The separate backend CI workflow does not
-run the frontend E2E test.
+The frontend's isolated Playwright test passed 13/13 in each API-origin mode (plus 3/3 in the
+workspace acceptance suite), covering create/authorize/capture/webhook/reconcile, lost-reply
+idempotent retries, bounded refunds, delivery receipts, and responsive/keyboard checks. It uses
+separate ports and in-memory H2; it does not connect to the configured PostgreSQL profile. The
+separate backend CI workflow does not run the frontend E2E test.
 
 ## Workspace profiles
 
@@ -73,7 +76,7 @@ provider. The PostgreSQL profile disables local profile login by default.
 1. A merchant creates a payment intent with an `Idempotency-Key`.
 2. Merchant or operator simulates authorization; the selected synthetic outcome is approve or decline.
 3. An approved intent can be captured. Capture writes a transactional outbox event.
-4. A merchant or operator delivers pending events through the in-process HMAC-signed webhook receiver.
+4. A merchant or operator delivers pending events through the in-process HMAC-signed webhook receiver. Each event's body is fixed when it is queued and every attempt (time, outcome, error) is recorded. Failed attempts retry with bounded backoff (8 attempts), then the event is FAILED; an operator can redeliver the same bytes or resolve it with a reason. The receiver applies each event once, so repeated or concurrent deliveries are acknowledged as duplicates.
 5. An operator reconciles captured/refunded totals against verified events.
 6. An operator can void an authorized intent or record a bounded simulated refund. Overlapping refunds can never total more than was captured, and a rejected attempt changes nothing.
 7. Anyone who can see the intent can read its refund history (`GET /api/v1/payment-intents/{id}/refunds`): reference, actor, reason, currency, amount and the refundable balance left after each refund. Refunds recorded before migration V4 show no actor or remaining balance.
@@ -99,7 +102,8 @@ export DATABASE_USERNAME='paybridge_app'
 export DATABASE_PASSWORD='replace-with-a-secret-from-your-secret-manager'
 export PAYBRIDGE_WEBHOOK_SECRET='at-least-32-random-bytes-from-your-secret-manager'
 export LOCAL_PROFILE_LOGIN_ENABLED=false
-mvn org.springframework.boot:spring-boot-maven-plugin:3.5.6:run
+export PAYBRIDGE_ALLOWED_HOSTS='api.example.org'   # extra Host names; 127.0.0.1, localhost and [::1] always pass, "*" is rejected at startup
+mvn org.springframework.boot:spring-boot-maven-plugin:3.5.16:run
 ```
 
 The local environment used to build this project has no Docker or PostgreSQL server, so the PostgreSQL profile has not been exercised here. H2 is used for local execution and integration tests, not as a production database substitute.

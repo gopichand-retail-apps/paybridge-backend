@@ -15,9 +15,13 @@ import com.paybridge.domain.AppRole;
 import com.paybridge.domain.DemoPrincipal;
 import com.paybridge.domain.PaymentStatus;
 import com.paybridge.domain.SimulationOutcome;
+import com.paybridge.persistence.AuditRepository;
 import com.paybridge.persistence.PaymentRepository;
 import com.paybridge.persistence.PaymentRepository.ActionIdempotencyRecord;
 import com.paybridge.persistence.PaymentRepository.CreateIdempotencyRecord;
+import com.paybridge.persistence.ReconciliationRepository;
+import com.paybridge.persistence.RefundRepository;
+import com.paybridge.persistence.WebhookReceiptRepository;
 import java.util.List;
 import java.util.Optional;
 import java.util.UUID;
@@ -34,14 +38,26 @@ public class PaymentApplicationService {
   private static final Pattern IDEMPOTENCY_KEY = Pattern.compile("[A-Za-z0-9._:-]{8,128}");
 
   private final PaymentRepository paymentRepository;
+  private final RefundRepository refundRepository;
+  private final WebhookReceiptRepository webhookReceiptRepository;
+  private final ReconciliationRepository reconciliationRepository;
+  private final AuditRepository auditRepository;
   private final PaymentProviderSimulator providerSimulator;
   private final WebhookDeliveryService webhookDeliveryService;
 
   public PaymentApplicationService(
       PaymentRepository paymentRepository,
+      RefundRepository refundRepository,
+      WebhookReceiptRepository webhookReceiptRepository,
+      ReconciliationRepository reconciliationRepository,
+      AuditRepository auditRepository,
       PaymentProviderSimulator providerSimulator,
       WebhookDeliveryService webhookDeliveryService) {
     this.paymentRepository = paymentRepository;
+    this.refundRepository = refundRepository;
+    this.webhookReceiptRepository = webhookReceiptRepository;
+    this.reconciliationRepository = reconciliationRepository;
+    this.auditRepository = auditRepository;
     this.providerSimulator = providerSimulator;
     this.webhookDeliveryService = webhookDeliveryService;
   }
@@ -95,7 +111,7 @@ public class PaymentApplicationService {
     String intentId = UUID.randomUUID().toString();
     paymentRepository.insertIntent(intentId, principal.merchantId(), request.amountMinor(), request.currency(),
         request.description().trim(), request.simulationOutcome().name(), key, requestHash);
-    paymentRepository.insertAuditEvent(principal.id(), principal.merchantId(),
+    auditRepository.insertAuditEvent(principal.id(), principal.merchantId(),
         "payment_intent.created", "payment_intent", intentId);
     LOGGER.info("eventName=paybridge.payment_intent.created outcome=success");
     return new CreateOutcome(requireAccessible(intentId, principal), false);
@@ -136,7 +152,7 @@ public class PaymentApplicationService {
     paymentRepository.insertCapture(intentId, intent.amountMinor(), providerSimulator.captureReference(),
         UUID.randomUUID().toString());
     paymentRepository.updateCapture(intentId, intent.amountMinor());
-    paymentRepository.insertOutboxEvent(intentId, "PAYMENT_CAPTURED", intent.amountMinor());
+    webhookDeliveryService.enqueue(intentId, "PAYMENT_CAPTURED", intent.amountMinor());
     rememberAction(principal, "CAPTURE", key, requestHash, intentId);
     recordAudit(principal, intent, "payment.capture.completed");
     LOGGER.info("eventName=paybridge.capture.completed outcome=success");
@@ -183,12 +199,12 @@ public class PaymentApplicationService {
     }
     // The guarded update runs first: it takes the row lock that makes the balance exact, and a rejected
     // attempt returns before any refund row, outbox event or idempotency record is written.
-    if (!paymentRepository.updateRefund(intentId, request.amountMinor())) {
+    if (!refundRepository.updateRefund(intentId, request.amountMinor())) {
       throw new ApiException(HttpStatus.CONFLICT, "REFUND_EXCEEDS_CAPTURE",
           "Refund exceeds the remaining captured amount");
     }
-    paymentRepository.insertRefund(intentId, request.amountMinor(), request.reason().trim(), principal.id());
-    paymentRepository.insertOutboxEvent(intentId, "PAYMENT_REFUNDED", request.amountMinor());
+    refundRepository.insertRefund(intentId, request.amountMinor(), request.reason().trim(), principal.id());
+    webhookDeliveryService.enqueue(intentId, "PAYMENT_REFUNDED", request.amountMinor());
     rememberAction(principal, "REFUND", key, requestHash, intentId);
     recordAudit(principal, intent, "payment.refund.recorded");
     LOGGER.info("eventName=paybridge.refund.completed outcome=success");
@@ -198,7 +214,7 @@ public class PaymentApplicationService {
   @Transactional(readOnly = true)
   public RefundHistoryView refundHistory(String intentId, DemoPrincipal principal) {
     PaymentIntentView intent = requireAccessible(intentId, principal);
-    List<RefundView> refunds = paymentRepository.findRefunds(intentId).stream()
+    List<RefundView> refunds = refundRepository.findRefunds(intentId).stream()
         .map(refund -> new RefundView(refund.id(), refund.paymentIntentId(), refund.actorId(),
             WorkspaceProfileCatalog.displayNameForActor(refund.actorId()).orElse(null), refund.reason(),
             refund.currency(), refund.amountMinor(), refund.remainingAfterMinor(), refund.createdAt()))
@@ -215,24 +231,24 @@ public class PaymentApplicationService {
         principal.id(), "RECONCILE", key);
     if (replay.isPresent()) {
       if (!replay.get().requestHash().equals(requestHash)) throw idempotencyConflict();
-      return paymentRepository.findReconciliation(replay.get().entityId())
+      return reconciliationRepository.findReconciliation(replay.get().entityId())
           .orElseThrow(() -> new ApiException(
               HttpStatus.NOT_FOUND, "RECONCILIATION_NOT_FOUND", "Reconciliation was not found"));
     }
     PaymentIntentView intent = requireAccessible(intentId, principal);
     requireRole(principal, AppRole.OPERATOR);
-    long observedCaptured = paymentRepository.sumWebhookAmount(intentId, "PAYMENT_CAPTURED");
-    long observedRefunded = paymentRepository.sumWebhookAmount(intentId, "PAYMENT_REFUNDED");
-    boolean pending = paymentRepository.countPendingWebhooks(intentId) > 0;
+    long observedCaptured = webhookReceiptRepository.sumWebhookAmount(intentId, "PAYMENT_CAPTURED");
+    long observedRefunded = webhookReceiptRepository.sumWebhookAmount(intentId, "PAYMENT_REFUNDED");
+    boolean pending = webhookReceiptRepository.countPendingWebhooks(intentId) > 0;
     String result = pending ? "PENDING" :
         observedCaptured == intent.capturedAmountMinor() && observedRefunded == intent.refundedAmountMinor()
             ? "MATCHED" : "MISMATCH";
-    String reconciliationId = paymentRepository.insertReconciliation(intentId, intent.capturedAmountMinor(),
+    String reconciliationId = reconciliationRepository.insertReconciliation(intentId, intent.capturedAmountMinor(),
         observedCaptured, intent.refundedAmountMinor(), observedRefunded, result);
     paymentRepository.insertActionIdempotency(principal.id(), "RECONCILE", key, requestHash, reconciliationId);
     recordAudit(principal, intent, "payment.reconciliation.completed");
     LOGGER.info("eventName=paybridge.reconciliation.completed outcome={}", result.toLowerCase());
-    return paymentRepository.findReconciliation(reconciliationId)
+    return reconciliationRepository.findReconciliation(reconciliationId)
         .orElseThrow(() -> new ApiException(HttpStatus.INTERNAL_SERVER_ERROR,
             "RECONCILIATION_UNAVAILABLE", "Reconciliation could not be loaded"));
   }
@@ -240,17 +256,17 @@ public class PaymentApplicationService {
   @Transactional(readOnly = true)
   public List<WebhookEventView> webhookEvents(DemoPrincipal principal, String intentId, int limit) {
     if (intentId != null) requireAccessible(intentId, principal);
-    return paymentRepository.findWebhookEvents(merchantScope(principal), intentId, checkedLimit(limit));
+    return webhookReceiptRepository.findWebhookEvents(merchantScope(principal), intentId, checkedLimit(limit));
   }
 
   @Transactional(readOnly = true)
   public List<ReconciliationView> reconciliations(DemoPrincipal principal, int limit) {
-    return paymentRepository.findReconciliations(merchantScope(principal), checkedLimit(limit));
+    return reconciliationRepository.findReconciliations(merchantScope(principal), checkedLimit(limit));
   }
 
   @Transactional(readOnly = true)
   public List<AuditEventView> auditEvents(DemoPrincipal principal, int limit) {
-    return paymentRepository.findAuditEvents(merchantScope(principal), checkedLimit(limit));
+    return auditRepository.findAuditEvents(merchantScope(principal), checkedLimit(limit));
   }
 
   public List<WebhookAck> deliverWebhooks(String intentId, DemoPrincipal principal) {
@@ -290,7 +306,7 @@ public class PaymentApplicationService {
   }
 
   private void recordAudit(DemoPrincipal principal, PaymentIntentView intent, String eventName) {
-    paymentRepository.insertAuditEvent(principal.id(), intent.merchantId(), eventName, "payment_intent", intent.id());
+    auditRepository.insertAuditEvent(principal.id(), intent.merchantId(), eventName, "payment_intent", intent.id());
   }
 
   private void requireStatus(PaymentIntentView intent, PaymentStatus expected) {

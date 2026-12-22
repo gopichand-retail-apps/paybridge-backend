@@ -195,7 +195,7 @@ class ControllerCoverageIntegrationTest {
 
     mockMvc.perform(post("/api/v1/webhooks/receiver")
             .contentType(MediaType.APPLICATION_JSON)
-            .header("X-PayBridge-Signature", webhookSignatureService.sign(body))
+            .header("PayBridge-Signature", webhookSignatureService.sign(body, Instant.now().getEpochSecond()))
             .content(body))
         .andExpect(status().isOk())
         .andExpect(jsonPath("$.eventId", equalTo(payload.eventId())))
